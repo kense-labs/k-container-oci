@@ -967,9 +967,139 @@ fn archive_roots(layout: const u8[:], index: const u8[:], images: Resolved[>..]&
     }
     images.clear(); images.append(tagged); return true;
 }
+fn docker_tag(name: const u8[:], target: const Descriptor&, line: i64, images: Resolved[>..]&) -> bool {
+    var normalized = str(""); var parts = oci_ref::Parts { .. };
+    if name.len > 512 || oci_ref::parse_reference(name, false, normalized, parts) != 0 || normalized.len > 512 || parts.digest_start != 0 || images.len >= 4096 { return false; }
+    for existing in images {
+        if existing.name[..] == normalized { return existing.target.digest[..] == target.digest[..]; }
+    }
+    images.push(Resolved { normalized, target, line }); return true;
+}
+fn docker_json(d: const Descriptor&) -> u8[>..] {
+    return str("{\"mediaType\":\"", d.media[..], "\",\"digest\":\"", d.digest[..], "\",\"size\":", d.size, "}");
+}
+fn docker_file(entries: const oci_archive_tar::Member[:], path: json::Node?) -> i64 {
+    let file, valid = json::as_string(path);
+    if !valid || file.len == 0 || file.len > 256 { return -1; }
+    return oci_archive_tar::lookup(entries, file);
+}
+// A Docker archive binds layer files to the uncompressed digests in config.rootfs.
+fn docker_layer(raw: const u8[:], diff: const u8[:], budget: i64&, out: Descriptor&) -> bool {
+    if !canonical(diff) || raw.len == 0 || budget < 0 { return false; }
+    var plain = str(""); var mt = str("application/vnd.docker.image.rootfs.diff.tar");
+    if raw.len >= 2 && raw[0] == 31 && raw[1] == 139 {
+        var pos = 0; var members: oci_archive_gzip::Member[>..] = [];
+        if oci_archive_gzip::inflate_bytes(raw, budget, 256, plain, members, pos) != 0 { return false; }
+        mt.append(".gzip");
+    } else if raw.len >= 4 && raw[0] == 40 && raw[1] == 181 && raw[2] == 47 && raw[3] == 253 {
+        var pos = 0; var frames: oci_archive_zstd::Frame[>..] = [];
+        if oci_archive_zstd::decompress_block(raw, budget, 256, plain, frames, pos) != 0 { return false; }
+        mt.append(".zstd");
+    } else {
+        if raw.len > budget { return false; }
+        plain.append(raw);
+    }
+    if plain.len < 1024 || plain.len % 512 != 0 || plain.len > budget || crypto::sha256_hex(plain) != diff[7..] { return false; }
+    budget -= plain.len; out = describe(mt, raw); return true;
+}
+fn docker_record(item: json::Node?, line: i64, data: const u8[:], entries: const oci_archive_tar::Member[:], images: Resolved[>..]&, plan: Stored[>..]&, generated: u8[>..]&, budget: i64&) -> bool {
+    if !unique_object(item) || plan.len > 4094 { return false; }
+    let ci = docker_file(entries, json::member(item, "Config")); if ci < 0 { return false; }
+    let entry = entries[ci];
+    if entry.size < 1 || entry.size > 1048576 || entry.size > budget { return false; }
+    budget -= entry.size;
+    let config = data[entry.start..entry.start + entry.size];
+    var nodes: json::Node[>..] = []; var buf = str("");
+    let doc, err = json::parse(config, nodes, buf);
+    if err.len > 0 || !unique_object(doc) { return false; }
+    let fs = json::member(doc, "rootfs"); if !unique_object(fs) { return false; }
+    let kind, ok = json::as_string(json::member(fs, "type"));
+    if !ok || kind != "layers" { return false; }
+    let ids = json::member(fs, "diff_ids"); guard ids else { return false; }
+    let layers = json::member(item, "Layers"); guard layers else { return false; }
+    let tags = json::member(item, "RepoTags"); guard tags else { return false; }
+    match ids.val { Arr => {}, _ => { return false; }, }
+    match layers.val { Arr => {}, _ => { return false; }, }
+    match tags.val { Arr => {}, _ => { return false; }, }
+    let mt = "application/vnd.docker.distribution.manifest.v2+json";
+    let cfg = describe("application/vnd.docker.container.image.v1+json", config);
+    var manifest = str("{\"schemaVersion\":2,\"mediaType\":\"", mt, "\",\"config\":", docker_json(cfg), ",\"layers\":[");
+    let slot = plan.len; plan.push(Stored { Descriptor { .. }, data.len + generated.len });
+    plan.push(Stored { cfg, entry.start });
+    var layer = layers.first; var id = ids.first;
+    while layer {
+        guard id else { return false; }
+        let diff, valid = json::as_string(id);
+        let idx = docker_file(entries, layer);
+        if !valid || idx < 0 || plan.len >= 4096 { return false; }
+        let file = entries[idx]; var desc = Descriptor { .. };
+        if !docker_layer(data[file.start..file.start + file.size], diff, budget, desc) { return false; }
+        if plan.len > slot + 2 { manifest.push(44); }
+        manifest.append(docker_json(desc)); plan.push(Stored { desc, file.start });
+        layer .= layer.next; id .= id.next;
+    }
+    if id { return false; }
+    manifest.append("]}");
+    if manifest.len > 1048576 || generated.len + manifest.len > 4194304 { return false; }
+    let target = describe(mt, manifest); plan[slot].desc = target; generated.append(manifest);
+    var tag = tags.first; var count = 0;
+    while tag {
+        let name, valid = json::as_string(tag);
+        if !valid || !docker_tag(name, target, line, images) { return false; }
+        count += 1; tag .= tag.next;
+    }
+    return count > 0;
+}
+fn docker_plan(data: const u8[:], entries: const oci_archive_tar::Member[:], images: Resolved[>..]&, blobs: Stored[>..]&, extra: u8[>..]&) -> bool {
+    let slot = oci_archive_tar::lookup(entries, "manifest.json"); if slot < 0 { return false; }
+    let e = entries[slot]; if e.size > 1048576 { return false; }
+    var nodes: json::Node[>..] = []; var text = str("");
+    let doc, err = json::parse(data[e.start..e.start + e.size], nodes, text);
+    guard doc else { return false; }
+    if err.len > 0 { return false; }
+    match doc.val { Arr => {}, _ => { return false; }, }
+    var item = doc.first; var line = 0; var budget = 134217728;
+    var roots: Resolved[>..] = []; var plan: Stored[>..] = []; var generated = str("");
+    while item {
+        line += 1;
+        if !docker_record(item, line, data, entries, roots, plan, generated, budget) { return false; }
+        item .= item.next;
+    }
+    if roots.len == 0 { return false; }
+    images.clear(); images.append(roots); blobs.clear(); blobs.append(plan); extra.clear(); extra.append(generated); return true;
+}
+// Only absent siblings of a present platform can be omitted. Existing bytes
+// always go through the normal descriptor validation before the first RPC.
+fn platform_children(entries: const oci_archive_tar::Member[:], refs: const Descriptor[:], depth: i64, pending: Pending[>..]&) -> bool {
+    var selected: Pending[>..] = [];
+    for child in refs {
+        if kind_of(child.media) == 0 || !canonical(child.digest) || child.size < 1 { return false; }
+        if oci_archive_tar::lookup(entries, str("blobs/sha256/", child.digest[7..])) >= 0 {
+            selected.push(Pending { child, depth + 1 });
+        }
+    }
+    if selected.len == 0 { return false; }
+    pending.append(selected); return true;
+}
+fn prepare_import(data: u8[>..]&, images: Resolved[>..]&, blobs: Stored[>..]&) -> bool {
+    var entries: oci_archive_tar::Member[>..] = [];
+    if data.len > 134217728 || !oci_archive_tar::catalog(data, data.len, 8192, entries) { return false; }
+    let a = oci_archive_tar::lookup(entries, "oci-layout");
+    let b = oci_archive_tar::lookup(entries, "index.json");
+    if a < 0 && b < 0 {
+        for e in entries { if e.name[..] == "oci-layout" || e.name[..] == "index.json" { return false; } }
+        var extra = str("");
+        if !docker_plan(data, entries, images, blobs, extra) { return false; }
+        data.append(extra); return true;
+    }
+    return oci_plan(data, entries, images, blobs);
+}
 fn archive_plan(data: const u8[:], images: Resolved[>..]&, blobs: Stored[>..]&) -> bool {
     var entries: oci_archive_tar::Member[>..] = [];
     if data.len > 134217728 || !oci_archive_tar::catalog(data, data.len, 8192, entries) { return false; }
+    return oci_plan(data, entries, images, blobs);
+}
+fn oci_plan(data: const u8[:], entries: const oci_archive_tar::Member[:], images: Resolved[>..]&, blobs: Stored[>..]&) -> bool {
     let a = oci_archive_tar::lookup(entries, "oci-layout");
     let b = oci_archive_tar::lookup(entries, "index.json");
     if a < 0 || b < 0 { return false; }
@@ -997,9 +1127,10 @@ fn archive_plan(data: const u8[:], images: Resolved[>..]&, blobs: Stored[>..]&) 
         if kind_of(desc.media) != 0 {
             var refs: Descriptor[>..] = [];
             if children(desc, bytes, refs) != 0 || refs.len == 0 || visits + pending.len + refs.len > 4096 { return false; }
-            for child in refs {
-                if kind_of(desc.media) == 1 && kind_of(child.media) == 0 { return false; }
-                pending.push(Pending { child, next.depth + 1 });
+            if kind_of(desc.media) == 1 {
+                if !platform_children(entries, refs, next.depth, pending) { return false; }
+            } else {
+                for child in refs { pending.push(Pending { child, next.depth + 1 }); }
             }
         }
     }
@@ -1038,7 +1169,7 @@ fn put_image(socket: const u8[:], item: const Resolved&) -> bool {
 }
 fn preload_archive(socket: const u8[:], name: const u8[:], raw: const u8[:], limit: i64, mirrors: const u8[:][:], out: Resolved[>..]&, report: PreloadReport&) -> i64 {
     var data = str(""); var images: Resolved[>..] = []; var plan: Stored[>..] = [];
-    if mirrors.len > 32 || !unpack_tar(name, raw, limit, data) || !archive_plan(data, images, plan) { return 5; }
+    if mirrors.len > 32 || !unpack_tar(name, raw, limit, data) || !prepare_import(data, images, plan) { return 5; }
     var created = str("");
     if lease_call(socket, "Create", "", created) != 0 { return 8; }
     let lease = field(field(created, 1), 1);

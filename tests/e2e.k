@@ -3,6 +3,7 @@ import container_oci from "..";
 import container_oci.internal.oci_watch;
 import os;
 import container_oci.internal.oci_bzip;
+import container_oci.internal.oci_archive_tar;
 fn main() {
     let text = """
     {"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",
@@ -112,5 +113,17 @@ fn main() {
     assert(delete_file(list) && delete_file(bz));
     assert(container_oci::poll_lists("", root, [], 2, false, watch, report) == 0 && report.removed == 2);
     assert(delete_file(cache) && delete_dir(root));
+    let legacy = "[{\"Config\":\"config.json\",\"RepoTags\":[\"busybox\",\"busybox:latest\"],\"Layers\":[\"layer.tar\"]}]";
+    let cfg_text = "{\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef\"]}}";
+    let empty_tar: u8[1024] = [0; 1024]; var packed = str(cfg_text, empty_tar, legacy);
+    let members = [oci_archive_tar::Member { "config.json", 0, cfg_text.len, false }, oci_archive_tar::Member { "layer.tar", cfg_text.len, 1024, false }, oci_archive_tar::Member { "manifest.json", cfg_text.len + 1024, legacy.len, false }];
+    var docs: container_oci::Stored[>..] = []; var extra = str("");
+    assert(container_oci::docker_plan(packed, members, imported, docs, extra));
+    assert(imported.len == 1 && imported[0].name[..] == "docker.io/library/busybox:latest" && docs.len == 3 && docs[0].start == packed.len);
+    assert(container_oci::verify_blob(imported[0].target, extra));
+    packed[cfg_text.len] = 1;
+    var keep = str("original"); docs.clear();
+    assert(!container_oci::docker_plan(packed, members, imported, docs, keep));
+    assert(keep == "original" && docs.len == 0 && imported.len == 1);
     print("E2E OK");
 }

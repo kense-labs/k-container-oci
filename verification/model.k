@@ -3,6 +3,7 @@ import container_oci from "..";
 import container_oci.internal.oci_watch;
 import container_oci.internal.oci_rpc;
 import container_oci.internal.oci_bzip;
+import container_oci.internal.oci_archive_tar;
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
     print(index, " ", if expected { 1 } else { 0 }, " ", if actual { 1 } else { 0 }, " ", if post { 1 } else { 0 });
 }
@@ -248,6 +249,49 @@ fn main() {
         var decoded = str("old"); let ok = oci_bzip::decode(src, 128, decoded);
         law(k, false, ok, decoded == "old"); k += 1;
     }
+    for mask in 8 { for malformed in 8 { for depth in [0, 15] {
+        var entries: oci_archive_tar::Member[>..]   = [];
+        var refs:    container_oci::Descriptor[>..] = [];
+        var queue:   container_oci::Pending[>..]    = [];
+        queue.push(container_oci::Pending { container_oci::Descriptor { .. }, 7 });
+        var keep = str("");
+        for i in 3 {
+            var hash = str(valid); hash[7] = (48 + i) as u8;
+            let media = if (malformed & (1 << i)) == 0 { "application/vnd.oci.image.manifest.v1+json" } else { "layer" };
+            refs.push(container_oci::Descriptor { media, hash, 10 });
+            if (mask & (1 << i)) != 0 {
+                entries.push(oci_archive_tar::Member { name: str("blobs/sha256/", hash[7..]), .. });
+                keep.push(hash[7]);
+            }
+        }
+        let expected = mask > 0 && malformed == 0;
+        let ok = container_oci::platform_children(entries, refs, depth, queue);
+        var actual = str(""); var post = queue.len >= 1 && queue[0].depth == 7;
+        for i in queue.len { if i > 0 { actual.push(queue[i].desc.digest[7]); post = post && queue[i].depth == depth + 1; } }
+        law(k, expected, ok, post && (if expected { actual == keep } else { queue.len == 1 })); k += 1;
+    } } }
+    let empty_tar: u8[1024] = [0; 1024];
+    let correct = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+    for i in 65 { for delta in 3 {
+        var hash = str(correct); if i < 64 { hash[7 + i] = if hash[7 + i] == '0' { '1' } else { '0' }; }
+        var budget = 1023 + delta; var desc = container_oci::Descriptor { size: 99, .. };
+        let expected = i == 64 && delta >= 1;
+        let ok = container_oci::docker_layer(empty_tar, hash, budget, desc);
+        let post = if expected { budget == delta - 1 && desc.digest[..] == correct && desc.size == 1024 } else { budget == 1023 + delta && desc.size == 99 };
+        law(k, expected, ok, post); k += 1;
+    } }
+    let names2: const u8[:][6] = ["busybox", "busybox:latest", "docker.io/library/busybox:latest", "index.docker.io/library/busybox:latest", "bad tag", ""];
+    for i in names2.len { for prior in 3 {
+        var images: container_oci::Resolved[>..] = [];
+        let target = container_oci::Descriptor { digest: valid, .. };
+        if prior > 0 {
+            images.push(container_oci::Resolved { "docker.io/library/busybox:latest", if prior == 1 { target } else { container_oci::Descriptor { digest: correct, .. } }, 1 });
+        }
+        let ok = container_oci::docker_tag(names2[i], target, 2, images);
+        let expected = i < 4 && prior != 2;
+        let post = if prior > 0 { images.len == 1 && images[0].line == 1 && images[0].target.digest[..] == (if prior == 1 { valid } else { correct }) } else if expected { images.len == 1 && images[0].name[..] == "docker.io/library/busybox:latest" } else { images.len == 0 };
+        law(k, expected, ok, post); k += 1;
+    } }
 }
 fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
     var item = str(""); container_oci::bytes_field(item, 10, name);
