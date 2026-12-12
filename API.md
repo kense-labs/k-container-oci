@@ -48,4 +48,8 @@ poll_lists(socket, root, mirrors, now, initial, state, report) 由单一所有�
 
 ### 离线 OCI 归档
 
-`preload_archive(socket, name, raw, limit, mirrors, out, report)` 按文件名解码 tar、gzip、Zstandard、LZ4 和 bzip2，支持 tgz、tzst、tbz。bzip2 支持 BZh1 至 BZh9、串联流、块和全流 CRC，最多 256 个流、4096 个块，拒绝旧式随机化块。只接受 USTAR、OCI layout 1.0.0、完整的 SHA-256 内容树和显式规范标签。原始和展开数据分别最多 128 MiB，最多 8192 项、4096 个描述符访问、深度 16。所有引用校验通过后才创建临时租约，分块写入内容、设置 GC 引用、创建或更新标签、释放租约，再固定镜像并更新别名和来源。0 成功，5 表示归档或参数不合法，8 表示远端操作失败。只有成功时替换 out，预检失败不替换 report。远端操作无事务回滚。未支持稀疏平台索引、Docker 旧布局和快照展开。
+`preload_archive(socket, name, raw, limit, mirrors, out, report)` 按文件名解码 tar、gzip、Zstandard、LZ4 和 bzip2，支持 tgz、tzst、tbz。bzip2 支持 BZh1 至 BZh9、串联流、块和全流 CRC，最多 256 个流、4096 个块，拒绝旧式随机化块。接受 USTAR 中的 OCI layout 1.0.0 或带 manifest.json 的 Docker 归档。原始和展开数据分别最多 128 MiB，最多 8192 项、4096 个描述符访问、深度 16。通过下述内容预检后才创建临时租约，分块写入内容、设置 GC 引用、创建或更新标签、释放租约，再固定镜像并更新别名和来源。0 成功，5 表示归档或参数不合法，8 表示远端操作失败。只有成功时替换 out，预检失败不替换 report。远端操作无事务回滚。快照展开由实际运行时负责。
+
+OCI 顶层必须带规范标签。平台索引允许缺少部分子清单，保留原始索引字节和摘要。每个已选索引必须至少有一个可用子项，已有但损坏的清单、缺少配置或层都失败。不会从同包的 manifest.json 绕过不完整的 OCI 布局。
+
+Docker 模式要求 Config、RepoTags 和 Layers，按 rootfs.diff_ids 顺序校验原始、gzip 或 Zstandard 层解压后的 SHA-256。配置和解压层累计预算 128 MiB，合成清单总计最多 4 MiB。短名称补全 docker.io 和缺省 latest，同一清单重复标签去重，冲突拒绝。未支持链接、无标签镜像和没有 manifest.json 的更早版本。归档层的文件语义由运行时验证。
