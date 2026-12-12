@@ -27,5 +27,17 @@ fn main() {
     assert(container_oci::check_store(other, folder) == 2);
     for i in 3 { let desc = if i == 0 { image.config } else { image.layers[i - 1] }; let path = str(folder, "/", desc.digest[7..]); assert(delete_file(path)); }
     assert(container_oci::check_store(image, folder) == 1);
+    let target = container_oci::describe("application/vnd.oci.image.manifest.v1+json", text);
+    var refs: container_oci::Descriptor[>..] = [];
+    assert(container_oci::children(target, text, refs) == 0 && refs.len == 3);
+    assert(refs[0].digest[..] == image.config.digest[..] && refs[2].digest[..] == image.layers[1].digest[..]);
+    assert(container_oci::children(target, "wrong", refs) == 5 && refs.len == 3);
+    assert(container_oci::get_digests("", target, refs) == 8 && refs.len == 3);
+    var req = str("");
+    assert(container_oci::source_request(target.digest, "localhost/test/image:t", ["example.org:5000"], req));
+    assert(container_oci::has_source(req, target.digest, "localhost", "test/image"));
+    assert(!container_oci::has_source(req, target.digest, "localhost", "wrong"));
+    assert(!container_oci::source_request(target.digest, "localhost/test/image", ["example.org"], req));
+    assert(container_oci::has_source(req, target.digest, "example.org:5000", "test/image"));
     print("E2E OK");
 }

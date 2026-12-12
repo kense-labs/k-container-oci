@@ -16,4 +16,54 @@ fn main() {
             law(k, i == 71 && n >= 0, ok, post); k += 1;
         }
     }
+    let media = ["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"];
+    let first = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    let a = str("{\"digest\":\"", first, "\",\"size\":2,\"mediaType\":\"test/a\"}");
+    let b = str("{\"digest\":\"", valid, "\",\"size\":3,\"mediaType\":\"test/b\"}");
+    let depths = [0, 16, 17];
+    let prior = [0, 4094, 4096];
+    for m in 4 { for fault in 4 { for event in 5 { for x in 3 { for y in 3 {
+        let index = m < 2;
+        var doc = str("{\"schemaVersion\":", if fault == 1 { 1 } else { 2 });
+        if fault == 2 { doc.append(",\"schemaVersion\":2"); }
+        if index { doc.append(",\"manifests\":["); doc.append(a); doc.push(','); }
+        else { doc.append(",\"config\":"); doc.append(a); doc.append(",\"layers\":["); }
+        if fault == 3 { doc.append("{}"); } else { doc.append(b); }
+        doc.append("]}");
+        var target = container_oci::describe(media[m], doc);
+        if event == 3 { target.size += 1; }
+        if event == 4 { target.digest = valid; }
+        var pending: container_oci::Pending[>..] = [];
+        pending.push(container_oci::Pending { target, depths[x] });
+        var staged: container_oci::Descriptor[>..] = [];
+        var visits = prior[y];
+        let status = if event == 1 { 7 } else if event == 2 { 8 } else { 0 };
+        let rc = container_oci::advance(pending, staged, visits, status, doc);
+        let expected = if x == 2 || y == 2 { 6 } else if event == 1 { 0 } else if event == 2 { 8 } else if event > 2 { 5 } else if fault == 3 { 4 } else if fault > 0 { 1 } else if index && (x == 1 || y == 1) { 6 } else { 0 };
+        var post = rc == expected && visits == prior[y] && pending.len == 1 && pending[0].desc.digest[..] == target.digest[..] && pending[0].depth == depths[x] && staged.len == 0;
+        if expected == 0 {
+            post = visits == prior[y] + 1;
+            if event == 1 { post = post && pending.len == 0 && staged.len == 0; }
+            else if index { post = post && pending.len == 2 && pending[1].desc.digest[..] == first && pending[0].desc.digest[..] == valid && pending[0].depth == 1 && staged.len == 1 && staged[0].digest[..] == target.digest[..]; }
+            else { post = post && pending.len == 0 && staged.len == 3 && staged[0].digest[..] == target.digest[..] && staged[1].digest[..] == first && staged[2].digest[..] == valid; }
+        }
+        law(k, expected == 0, rc == 0, post); k += 1;
+    } } } } }
+    let names = ["pause:1", "localhost/team/image:1", "missing", "host:5000/no-tag", "repo:bad tag"];
+    let mirrors = ["mirror.local", "bad/path", "", "bad host"];
+    for x in 5 { for y in 4 {
+        var request = str("old");
+        let ok = container_oci::source_request(valid, names[x], [mirrors[y], mirrors[y]], request);
+        var post = request == "old";
+        if ok {
+            let host = if x == 0 { "docker.io" } else { "localhost" };
+            let repo = if x == 0 { "library/pause" } else { "team/image" };
+            let mask = container_oci::field(request, 2);
+            let one = str("labels.containerd.io/distribution.source.", host);
+            let two = "labels.containerd.io/distribution.source.mirror.local";
+            var expected_mask = str(""); expected_mask.push(10); expected_mask.push(one.len as u8); expected_mask.append(one); expected_mask.push(10); expected_mask.push(two.len as u8); expected_mask.append(two);
+            post = mask == expected_mask && container_oci::has_source(request, valid, host, repo) && container_oci::has_source(request, valid, "mirror.local", repo);
+        }
+        law(k, x < 2 && y == 0, ok, post); k += 1;
+    } }
 }

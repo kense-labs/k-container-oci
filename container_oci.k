@@ -1,4 +1,8 @@
 namespace container_oci;
+import json;
+import .internal.oci_pb;
+import .internal.oci_rpc;
+import .internal.oci_ref;
 import std;
 import os;
 import .internal.val;
@@ -6,6 +10,11 @@ import .internal.crypto;
 struct Descriptor { media: u8[..128] = "", digest: u8[..71] = "", size: i64 = 0 }
 struct Manifest { config: Descriptor = Descriptor { .. }, layers: Descriptor[64] = [Descriptor { .. }; 64], count: i64 = 0 }
 fn oci_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 5 { return "invalid descriptor length or digest"; }
+    if rc == 6 { return "descriptor graph exceeds budget"; }
+    if rc == 7 { return "content not found"; }
+    if rc == 8 { return "content RPC or label confirmation failed"; }
+    if rc == 9 { return "invalid image source or label request"; }
     if rc == 0 { return "ok"; } if rc == 1 { return "invalid manifest"; } if rc == 2 { return "invalid config"; } if rc == 3 { return "invalid layers"; } return "invalid layer descriptor";
 }
 fn canonical(d: const u8[:]) -> bool {
@@ -53,4 +62,203 @@ fn check_store(image: const Manifest&, dir: const u8[:]) -> i64 {
         if stat_kind(path, false) != 1 || stat_size(path, false) != d.size || !read_file(path, data) || !verify_blob(d, data) { return i + 1; }
     }
     return 0;
+}
+
+fn describe(media: const u8[:], data: const u8[:]) -> Descriptor {
+    if media.len == 0 || media.len > 128 { return Descriptor { .. }; }
+    let hash = str("sha256:", crypto::sha256_hex(data));
+    return Descriptor { media, hash, data.len };
+}
+fn kind_of(mt: const u8[:]) -> i64 {
+    if mt == "application/vnd.oci.image.index.v1+json" || mt == "application/vnd.docker.distribution.manifest.list.v2+json" { return 1; }
+    if mt == "application/vnd.oci.image.manifest.v1+json" || mt == "application/vnd.docker.distribution.manifest.v2+json" { return 2; }
+    return 0;
+}
+fn unique_object(obj: json::Node?) -> bool {
+    guard obj else { return false; }
+    match obj.val { Obj => {}, _ => { return false; }, }
+    var a = obj.first; var count = 0;
+    while a {
+        count += 1; if count > 128 { return false; }
+        var b = a.next; while b { if a.key == b.key { return false; } b .= b.next; }
+        a .= a.next;
+    }
+    return true;
+}
+fn decode_target(obj: json::Node?, out: Descriptor&) -> bool {
+    if !unique_object(obj) { return false; }
+    let digest, a = json::as_string(json::member(obj, "digest"));
+    let media, b = json::as_string(json::member(obj, "mediaType"));
+    let size, c = json::as_i64(json::member(obj, "size"));
+    if !a || !b || !c || size < 0 || !canonical(digest) || media.len == 0 || media.len > 128 { return false; }
+    out = Descriptor { media, digest, size }; return true;
+}
+fn children(target: const Descriptor&, blob: const u8[:], out: Descriptor[>..]&) -> i64 {
+    if blob.len > 1048576 || !verify_blob(target, blob) { return 5; }
+    let kind = kind_of(target.media);
+    if kind == 0 { out.clear(); return 0; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(blob, nodes, decoded);
+    if err.len > 0 || !unique_object(root) { return 1; }
+    let version, ok = json::as_i64(json::member(root, "schemaVersion"));
+    if !ok || version != 2 { return 1; }
+    if json::member(root, "mediaType") {
+        let media, valid = json::as_string(json::member(root, "mediaType"));
+        if !valid || media != target.media[..] { return 1; }
+    }
+    var staged: Descriptor[>..] = [];
+    var d = Descriptor { .. };
+    if kind == 2 {
+        if !decode_target(json::member(root, "config"), d) { return 2; }
+        staged.push(d);
+    }
+    let list = json::member(root, if kind == 1 { "manifests" } else { "layers" }); guard list else { return 3; }
+    match list.val { Arr => {}, _ => { return 3; }, }
+    var item = list.first;
+    while item {
+        if staged.len >= 4096 { return 6; }
+        if !decode_target(item, d) { return 4; }
+        staged.push(d); item .= item.next;
+    }
+    out.clear(); out.append(staged); return 0;
+}
+fn bytes_field(out: u8[>..]&, tag: u8, bytes: const u8[:]) {
+    out.push(tag); oci_pb::put(out, bytes.len as u64); out.append(bytes);
+}
+fn field(data: const u8[:], number: i64) -> const u8[:] {
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(data, 0, fields, pos) != 0 { return ""; }
+    var start = -1; var end = -1;
+    for f in fields {
+        if f.number == number {
+            if start >= 0 || f.wire != 2 { return ""; }
+            start = f.payload; end = f.stop;
+        }
+    }
+    if start < 0 { return ""; }
+    return data[start..end];
+}
+fn content_rpc(socket: const u8[:], method: const u8[:], body: const u8[:], reply: u8[>..]&) -> i64 {
+    var status: i64 = -1;
+    let path = str("/containerd.services.content.v1.Content/", method);
+    let rc = oci_rpc::unix_unary(socket, path, body, 65530, 5000, reply, status);
+    if rc == 6 && status == 5 { return 7; }
+    return if rc == 0 { 0 } else { 8 };
+}
+fn read_target(socket: const u8[:], target: const Descriptor&, out: u8[>..]&) -> i64 {
+    if !canonical(target.digest) || target.size < 1 || target.size > 1048576 { return 5; }
+    var buf = str("");
+    while buf.len < target.size {
+        let count = min(16384, target.size - buf.len);
+        var request = str(""); bytes_field(request, 10, target.digest);
+        request.push(16); oci_pb::put(request, buf.len as u64);
+        request.push(24); oci_pb::put(request, count as u64);
+        var reply = str("");
+        let rc = content_rpc(socket, "Read", request, reply);
+        if rc == 7 && buf.len > 0 { return 8; }
+        if rc != 0 { return rc; }
+        let data = field(reply, 2);
+        if data.len != count { return 5; }
+        buf.append(data);
+    }
+    if !verify_blob(target, buf) { return 5; }
+    out.clear(); out.append(buf); return 0;
+}
+struct Pending { desc: Descriptor, depth: i64 }
+// Pop only after verification. A rejected transition cannot leak a partial traversal.
+fn advance(pending: Pending[>..]&, staged: Descriptor[>..]&, visits: i64&, status: i64, data: const u8[:]) -> i64 {
+    if pending.len == 0 || visits < 0 || visits >= 4096 || staged.len >= 4096 { return 6; }
+    let next = pending[pending.len - 1];
+    if next.depth < 0 || next.depth > 16 { return 6; }
+    if status == 7 { pending.pop(); visits += 1; return 0; }
+    if status != 0 { return status; }
+    var refs: Descriptor[>..] = [];
+    let parsed = children(next.desc, data, refs);
+    if parsed != 0 { return parsed; }
+    let index = kind_of(next.desc.media) == 1;
+    if index {
+        if pending.len + refs.len + visits > 4096 || (next.depth == 16 && refs.len > 0) { return 6; }
+    } else if staged.len + 1 + refs.len > 4096 { return 6; }
+    pending.pop(); visits += 1;
+    staged.push(next.desc);
+    if index {
+        for i in refs.len { pending.push(Pending { refs[refs.len - 1 - i], next.depth + 1 }); }
+    } else { staged.append(refs); }
+    return 0;
+}
+fn get_digests(socket: const u8[:], target: const Descriptor&, out: Descriptor[>..]&) -> i64 {
+    var staged:  Descriptor[>..] = [];
+    var pending: Pending[>..]    = [];
+    pending.push(Pending { target, 0 });
+    var visits = 0;
+    while pending.len > 0 {
+        let next = pending[pending.len - 1];
+        var data = str("");
+        let rc = read_target(socket, next.desc, data);
+        let result = advance(pending, staged, visits, rc, data);
+        if result != 0 { return result; }
+    }
+    out.clear(); out.append(staged); return 0;
+}
+fn has_source(reply: const u8[:], digest: const u8[:], registry: const u8[:], repo: const u8[:]) -> bool {
+    let info = field(reply, 1);
+    if !canonical(digest) || field(info, 1) != digest || repo.len == 0 { return false; }
+    let key = str("containerd.io/distribution.source.", registry);
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(info, 0, fields, pos) != 0 { return false; }
+    var found = false;
+    for f in fields {
+        if f.number != 5 { continue; }
+        if f.wire != 2 { return false; }
+        let pair = info[f.payload..f.stop];
+        if field(pair, 1) == key {
+            if found || field(pair, 2) != repo { return false; }
+            found = true;
+        }
+    }
+    return found;
+}
+fn source_request(digest: const u8[:], name: const u8[:], mirrors: const u8[:][:], out: u8[>..]&) -> bool {
+    if !canonical(digest) || mirrors.len > 32 { return false; }
+    var normalized = str(""); var parts = oci_ref::Parts { .. };
+    if oci_ref::parse_reference(name, true, normalized, parts) != 0 { return false; }
+    let repo = normalized[parts.registry_end + 1..parts.repository_end];
+    let origin = normalized[..parts.registry_end];
+    var info = str(""); var mask = str(""); bytes_field(info, 10, digest);
+    for i in mirrors.len + 1 {
+        let registry = if i == 0 { origin } else { mirrors[i - 1] };
+        if registry.len > 255 || !oci_ref::registry(registry) { return false; }
+        var duplicate = i > 0 && registry == origin;
+        if i > 1 { for j in i - 1 { if registry == mirrors[j] { duplicate = true; } } }
+        if duplicate { continue; }
+        let key = str("containerd.io/distribution.source.", registry);
+        var pair = str(""); bytes_field(pair, 10, key); bytes_field(pair, 18, repo);
+        bytes_field(info, 42, pair); bytes_field(mask, 10, str("labels.", key));
+    }
+    var request = str(""); bytes_field(request, 10, info); bytes_field(request, 18, mask);
+    if request.len > 16379 { return false; }
+    out.clear(); out.append(request); return true;
+}
+struct Applied { updated: i64 = 0, missing: i64 = 0, failed: i64 = 0 }
+fn label_sources(socket: const u8[:], target: const Descriptor&, name: const u8[:], mirrors: const u8[:][:], report: Applied&) -> i64 {
+    var normalized = str(""); var parts = oci_ref::Parts { .. };
+    var request = str("");
+    if !source_request(target.digest, name, mirrors, request) || oci_ref::parse_reference(name, true, normalized, parts) != 0 { return 9; }
+    let repo = normalized[parts.registry_end + 1..parts.repository_end];
+    var targets: Descriptor[>..] = [];
+    let rc = get_digests(socket, target, targets);
+    if rc != 0 { return rc; }
+    var result = Applied { .. };
+    for i in targets.len {
+        let digest = targets[i].digest;
+        if !source_request(digest, name, mirrors, request) { return 9; }
+        var reply = str("");
+        let status = content_rpc(socket, "Update", request, reply);
+        if status == 7 { result.missing += 1; continue; }
+        var ok = status == 0 && has_source(reply, digest, normalized[..parts.registry_end], repo);
+        for m in mirrors { if !has_source(reply, digest, m, repo) { ok = false; } }
+        if ok { result.updated += 1; } else { result.failed += 1; }
+    }
+    report = result;
+    return if result.failed == 0 { 0 } else { 8 };
 }
