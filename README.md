@@ -1,9 +1,22 @@
 # k-container-oci
 
-**规划中 · Planned** · K0962 · P1 · [MIT](LICENSE)
+K0962 · 镜像清单 · **实验性实现** · [MIT](LICENSE) · [生态目录](https://github.com/kense-labs/kense/tree/main/ecosystem)
 
-K 语言的镜像清单库，属于「开发与运维 / 容器与镜像」。当前提供设计和验收计划，尚无可导入实现或已通过的测试。
+解析 OCI v2 镜像清单、配置和最多 64 个有序层，校验 tar、gzip 或 zstd 层描述符、SHA-256 及大小。check_store 按顺序读取本地内容寻址目录，报告首个不匹配的对象。单对象读取上限 64 MiB，不解压或启动实例。端到端使用合成载荷核对字节与顺序，不验证 tar 格式。
 
-[独立设计](DESIGN.md) · [接口规划](API.md) · [验收用例](ACCEPTANCE.md) · [同领域清单](https://github.com/kense-labs/kense/tree/main/ecosystem/tracks/container.md) · [生态主仓库](https://github.com/kense-labs/kense/tree/main/ecosystem)
+## 使用与验证
 
-This is a proposed K library. No runtime or release is available yet.
+在消费项目运行 `k add kense-labs/k-container-oci` 和 `k lock`，然后在源码中使用 `import container_oci;`。
+
+[实现](container_oci.k) · [端到端示例](tests/e2e.k) · [验证记录与反例](verification/README.md)
+
+~~~sh
+k install --locked --offline
+k test --locked --offline
+k verify
+k build --locked --offline
+~~~
+
+破坏 SHA-256 规范文本的 71 个字节位置及不破坏对照，大小从 -1 到 4，共 432 例。验证配置拒绝后不覆盖旧清单，合法摘要仅在长度与内容均匹配时通过。
+
+[设计](DESIGN.md)、[接口草案](API.md)和[验收规划](ACCEPTANCE.md)保留立项时的约定。已验证边界以当前证据为准。
