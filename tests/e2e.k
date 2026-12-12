@@ -1,0 +1,31 @@
+import std;
+import container_oci from "..";
+import os;
+fn main() {
+    let text = """
+    {"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",
+    "config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":2,"digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+    "layers":[
+    {"mediaType":"application/vnd.oci.image.layer.v1.tar","size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+    {"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","size":5,"digest":"sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}]}
+    """;
+    var image = container_oci::Manifest { .. };
+    assert(container_oci::read_manifest(text, image) == 0 && image.count == 2);
+    assert(container_oci::verify_blob(image.config, "{}"));
+    assert(container_oci::verify_blob(image.layers[0], "abc") && container_oci::verify_blob(image.layers[1], "hello"));
+    assert(!container_oci::verify_blob(image.layers[0], "hello") && !container_oci::verify_blob(image.layers[1], "HELLO"));
+    let rc = container_oci::read_manifest("{\"schemaVersion\":1}", image);
+    assert(container_oci::oci_diagnostic(rc) == "invalid manifest" && image.count == 2);
+    var other = container_oci::Manifest { .. }; assert(container_oci::read_manifest(text, other) == 0);
+    let folder = str("blobs-", random_seed()); assert(make_dir(folder)); defer delete_dir(folder);
+    for i in 3 {
+        let desc = if i == 0 { image.config } else { image.layers[i - 1] };
+        let file = str(folder, "/", desc.digest[7..]); assert(write_file(file, if i == 0 { "{}" } else if i == 1 { "abc" } else { "hello" }));
+    }
+    assert(container_oci::check_store(other, folder) == 0);
+    let file = str(folder, "/", other.layers[0].digest[7..]); assert(write_file(file, "bad"));
+    assert(container_oci::check_store(other, folder) == 2);
+    for i in 3 { let desc = if i == 0 { image.config } else { image.layers[i - 1] }; let path = str(folder, "/", desc.digest[7..]); assert(delete_file(path)); }
+    assert(container_oci::check_store(image, folder) == 1);
+    print("E2E OK");
+}
