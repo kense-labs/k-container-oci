@@ -45,3 +45,7 @@ preload_list(socket, path, mirrors, out, report) 接收可信本地普通文件�
 poll_lists(socket, root, mirrors, now, initial, state, report) 由单一所有者串行轮询。state 为 internal.oci_watch.Entry 的动态数组，每个根独立持有。now 是单调毫秒数，首次调用 initial 为真。递归选择小写 .txt 普通文件，启动立即处理，后续变化等待最后一次观察到变化后两秒。未确认记录下次重新尝试。删除只移除缓存，不删除镜像。返回 0 表示扫描和就绪工作成功，6 为预算错误，8 为读取、缓存或导入失败，9 为参数错误。报告分别列出加载、恢复、失败、等待和移除数量。
 
 只在已有 .cache.json 时持久化。按路径记录 size、整秒 UTC modTime、images，并额外记录 sha256。旧记录没有摘要时按上游大小和修改时间比较。images 为 null 要求重做。首次命中时重新固定缓存记录，恢复失败改为完整预拉取。缓存格式错误中止扫描，保留原文件。已成功执行的远端操作不回滚。使用受信任目录，要求单写入者及原子发布。扫描不捕获轮询间瞬时文件。当前仅支持文本清单，缓存为 K3s 字段子集，未知字段不保证保留。最多 4096 条缓存记录、32768 个镜像名、16 MiB JSON，目录扫描预算见 k-fs-watch。
+
+### 离线 OCI 归档
+
+`preload_archive(socket, name, raw, limit, mirrors, out, report)` 按文件名解码 tar、gzip、Zstandard、LZ4，支持 tgz、tzst。只接受 USTAR、OCI layout 1.0.0、完整的 SHA-256 内容树和显式规范标签。原始和展开数据分别最多 128 MiB，最多 8192 项、4096 个描述符访问、深度 16。所有引用校验通过后才创建临时租约，分块写入内容、设置 GC 引用、创建或更新标签、释放租约，再固定镜像并更新别名和来源。0 成功，5 表示归档或参数不合法，8 表示远端操作失败。只有成功时替换 out，预检失败不替换 report。远端操作无事务回滚。未支持稀疏平台索引、Docker 旧布局、bzip2、自动扫描压缩文件和快照展开。
