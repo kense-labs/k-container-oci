@@ -1,5 +1,6 @@
 import std;
 import container_oci from "..";
+import container_oci.internal.oci_watch;
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
     print(index, " ", if expected { 1 } else { 0 }, " ", if actual { 1 } else { 0 }, " ", if post { 1 } else { 0 });
 }
@@ -176,6 +177,27 @@ fn main() {
         let post = if x < 3 { container_oci::field(container_oci::field(request, 1), 1) == spellings[x] } else { request == "previous" };
         law(k, x < 3, ok, post && value == spellings[x]); k += 1;
     } }
+    let time_values = ["2023-11-14T22:13:20Z", "2023-11-14T22:13:21Z", "2023-11-14T23:13:20+01:00", "2023-02-29T00:00:00Z"];
+    let lists = ["null", "[]", "[\"localhost/valid:1\"]", "[1]"];
+    let hashes = ["", ",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", ",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"", ",\"sha256\":\"xyz\""];
+    for t in 4 { for images in 4 { for h in 4 { for size in [2, 3, -1] {
+        let raw = str("{\"/images/list.txt\":{\"modTime\":\"", time_values[t], "\",\"size\":", size, ",\"images\":", lists[images], hashes[h], "}}");
+        var rows: container_oci::CachedList[>..] = [];
+        rows.push(container_oci::CachedList { path: "old", size: 0, modified: 0, .. });
+        var tags: container_oci::ImageName[>..] = []; tags.push(container_oci::ImageName { "keep" });
+        let ok = container_oci::decode_cache(raw, rows, tags);
+        let valid_cache = t != 3 && images != 3 && h != 3 && size >= 0;
+        let want = valid_cache && t != 1 && size == 3 && images != 0 && h != 2;
+        let entry = oci_watch::Entry { path: "/images/list.txt", size: 3, modified: 1700000000, digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .. };
+        let reuse = ok && rows.len == 1 && container_oci::cache_matches(rows[0], entry);
+        var post = !valid_cache && !ok && rows.len == 1 && rows[0].path[..] == "old" && tags.len == 1 && tags[0].value[..] == "keep";
+        if ok {
+            var encoded = str("");
+            post = valid_cache && rows.len == 1 && rows[0].count == images - 1 && tags.len == (if images == 2 { 1 } else { 0 }) && container_oci::encode_cache(rows, tags, encoded);
+            post = post && find(encoded, if t == 1 { "2023-11-14T22:13:21Z" } else { "2023-11-14T22:13:20Z" }) >= 0;
+        }
+        law(k, want, reuse, post); k += 1;
+    } } } }
 }
 fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
     var item = str(""); container_oci::bytes_field(item, 10, name);

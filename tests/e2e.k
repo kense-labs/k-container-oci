@@ -1,5 +1,6 @@
 import std;
 import container_oci from "..";
+import container_oci.internal.oci_watch;
 import os;
 fn main() {
     let text = """
@@ -74,5 +75,18 @@ fn main() {
     assert(container_oci::preload_list("", path, ["mirror.test"], saved, state) == 0 && saved.len == 0 && state.stage == 5 && state.ignored == 1);
     assert(container_oci::prefix_request(target.digest, "localhost/app:1", ["mirror.test/cache/"], req));
     assert(container_oci::has_source(req, target.digest, "mirror.test/cache", "app"));
+    let root = str("directory-", random_seed()); assert(make_dir(root));
+    let cache = str(root, "/.cache.json"); let list = str(root, "/list.txt");
+    assert(write_file(cache, "") && write_file(list, "\n"));
+    var watch: oci_watch::Entry[>..] = []; var report = container_oci::ScanReport { .. };
+    assert(container_oci::poll_lists("", root, ["mirror.test"], 0, true, watch, report) == 0 && report.loaded == 1 && report.persisted);
+    var snapshot = str(""); assert(read_file(cache, snapshot) && find(snapshot, "list.txt") >= 0);
+    assert(container_oci::poll_lists("", root, ["mirror.test"], 0, true, watch, report) == 0 && report.restored == 1);
+    assert(write_file_atomic(cache, "{") && delete_file(list));
+    assert(container_oci::poll_lists("", root, ["mirror.test"], 1, false, watch, report) == 8 && watch.len == 1);
+    var corrupt = str(""); assert(read_file(cache, corrupt) && corrupt == "{");
+    assert(write_file_atomic(cache, snapshot));
+    assert(container_oci::poll_lists("", root, ["mirror.test"], 2, false, watch, report) == 0 && report.removed == 1 && watch.len == 0);
+    assert(delete_file(cache) && delete_dir(root));
     print("E2E OK");
 }

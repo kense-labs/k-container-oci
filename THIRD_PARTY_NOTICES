@@ -29,3 +29,5 @@ internal/oci_pb.k from kense-labs/k-codec-protobuf d2842202f9f01fcbc73fb622b8bc0
 internal/oci_ref.k and oci_ip.k from kense-labs/k-container-reference 035e9ff954e5e531e1c0bf3d3becc5945b5a71b0
 IP parser adapted from https://github.com/kense-labs/k-net-ip at 67f0f964a20f89d00be6d96c99125f560a0aba16
 Unicode White_Space scanner from kense-labs/k-build-semver e84e4a11d3c3da099cce6011ba3386d61bb59a81 (MIT).
+internal/oci_watch.k from kense-labs/k-fs-watch cf675555020439efd63acaa39fa5038208f2a8ea (MIT). Uses existing SHA-256 implementation.
+internal/oci_civil.k and oci_stamp.k adapted from kense-labs/k-cloud-kube 15ede3733c95c0083d0bf6a3852514557ff023ae (MIT).

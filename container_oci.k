@@ -1,4 +1,7 @@
 namespace container_oci;
+import .internal.oci_watch;
+import .internal.oci_civil;
+import .internal.oci_stamp;
 import json;
 import .internal.oci_pb;
 import .internal.oci_rpc;
@@ -651,4 +654,176 @@ fn clear_legacy_lease(socket: const u8[:]) -> i64 {
     var request = str(""); bytes_field(request, 10, "k3s");
     var empty = str(""); let status = lease_call(socket, "Delete", request, empty);
     return if status == 7 { 0 } else { status };
+}
+
+struct CachedList {
+    path:  u8[..1024], size: i64, modified: i64, digest: u8[..64] = "",
+    start: i64                                                    = 0, count: i64 = 0, keep: bool = true,
+}
+struct ScanReport {
+    loaded:  i64 = 0, restored: i64 = 0, failed: i64 = 0, removed: i64 = 0,
+    waiting: i64 = 0, persisted: bool = false,
+}
+fn two_digits(dst: u8[>..]&, n: i64) {
+    if n < 10 { dst.push('0'); }
+    dst.append(str(n));
+}
+fn cache_time(t: i64) -> u8[>..] {
+    var d = oci_civil::Date { .. };
+    if t < 0 || oci_civil::from_unix(t, d) != 0 { return str(""); }
+    var dst = str(d.year, "-"); two_digits(dst, d.month); dst.push('-'); two_digits(dst, d.day);
+    dst.push('T'); two_digits(dst, t / 3600 % 24); dst.push(':'); two_digits(dst, t / 60 % 60);
+    dst.push(':'); two_digits(dst, t % 60); dst.push('Z'); return dst;
+}
+fn decode_cache(data: const u8[:], rows: CachedList[>..]&, tags: ImageName[>..]&) -> bool {
+    if data.len > 16777216 { return false; }
+    if data.len == 0 { rows.clear(); tags.clear(); return true; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(data, nodes, decoded);
+    guard root else { return false; }
+    if err.len > 0 { return false; }
+    match root.val { Obj => {}, _ => { return false; }, }
+    var entries: CachedList[>..] = []; var names: ImageName[>..] = [];
+    var item = root.first;
+    while item {
+        if entries.len >= 4096 || !unique_object(item) || item.key.len == 0 || item.key.len > 1024 || contains(item.key, 0) { return false; }
+        let size, ok = json::as_i64(json::member(item, "size"));
+        let date, valid = json::as_string(json::member(item, "modTime"));
+        let stamp, ns, parsed = oci_stamp::parse_timestamp(date);
+        if !ok || size < 0 || !valid || !parsed || stamp < 0 || ns != 0 { return false; }
+        var row = CachedList { path: item.key, size: size, modified: stamp, start: names.len, .. };
+        if json::member(item, "sha256") {
+            let hash, found = json::as_string(json::member(item, "sha256"));
+            if !found || hash.len != 64 || !oci_ref::lower_hex(hash) { return false; }
+            row.digest = hash;
+        }
+        let images = json::member(item, "images");
+        if images {
+            match images.val {
+                Arr => {
+                    var n = images.first;
+                    while n {
+                        let value, good = json::as_string(n);
+                        if !good || value.len == 0 || value.len > 512 || contains(value, 0) || names.len >= 32768 { return false; }
+                        names.push(ImageName { value }); row.count += 1; n .= n.next;
+                    }
+                },
+                Null => { row.count = -1; },
+                _ => { return false; },
+            }
+        } else { row.count = -1; }
+        entries.push(row); item .= item.next;
+    }
+    sort(entries) { a, b => compare(a.path, b.path) < 0 }
+    for i in entries.len { if i > 0 && entries[i - 1].path[..] == entries[i].path[..] { return false; } }
+    rows.clear(); rows.append(entries); tags.clear(); tags.append(names); return true;
+}
+fn encode_cache(rows: const CachedList[:], tags: const ImageName[:], out: u8[>..]&) -> bool {
+    var data = str("{"); var count = 0; var images = 0;
+    for row in rows {
+        if !row.keep { continue; }
+        count += 1; images += max(0, row.count);
+        if count > 4096 || images > 32768 || row.start < 0 || row.start > tags.len || row.count < -1 || row.count > tags.len - row.start { return false; }
+        let date = cache_time(row.modified); if date.len == 0 { return false; }
+        if count > 1 { data.push(','); }
+        json::format_string(data, row.path);
+        data.append(str(":{\"size\":", row.size, ",\"modTime\":\"", date, "\""));
+        if row.digest.len > 0 { data.append(str(",\"sha256\":\"", row.digest[..], "\"")); }
+        if row.count < 0 { data.append(",\"images\":null}"); continue; }
+        data.append(",\"images\":[");
+        for i in row.count {
+            if i > 0 { data.push(','); }
+            json::format_string(data, tags[row.start + i].value);
+        }
+        data.append("]}");
+    }
+    data.push('}'); if data.len > 16777216 { return false; }
+    out.clear(); out.append(data); return true;
+}
+fn cache_matches(row: const CachedList&, e: const oci_watch::Entry&) -> bool {
+    return row.count >= 0 && row.path[..] == e.path[..] && row.size == e.size && row.modified == e.modified && (row.digest.len == 0 || row.digest[..] == e.digest[..]);
+}
+
+fn restore_pins(socket: const u8[:], row: const CachedList&, names: const ImageName[:]) -> bool {
+    if row.count < 0 || row.start < 0 || row.start > names.len || row.count > names.len - row.start { return false; }
+    for i in row.count {
+        let rc = set_pin(socket, names[row.start + i].value, true);
+        if rc != 0 && rc != 11 { return false; }
+    }
+    return true;
+}
+fn cache_slot(rows: const CachedList[:], count: i64, path: const u8[:]) -> i64 {
+    var lo = 0; var hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let cmp = compare(rows[mid].path, path);
+        if cmp == 0 { return mid; }
+        if cmp < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return -1;
+}
+// Call repeatedly with monotonic milliseconds. One owner per root.
+fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], now: i64, initial: bool, state: oci_watch::Entry[>..]&, report: ScanReport&) -> i64 {
+    if root.len > 1012 || mirrors.len > 32 { return 9; }
+    for m in mirrors { if registry_prefix(m).len == 0 { return 9; } }
+    var pending: oci_watch::Entry[>..] = [];
+    if !initial { pending.append(state); }
+    var removed: oci_watch::Entry[>..] = [];
+    let ready = oci_watch::scan_tree(root, ".txt", now, 2000, initial, pending, removed);
+    if ready < 0 { return if ready == -3 { 6 } else { 8 }; }
+    var result = ScanReport { removed: removed.len, .. };
+    for item in pending { if item.event != 0 && !oci_watch::ready(item) { result.waiting += 1; } }
+    if ready == 0 && !initial && removed.len == 0 {
+        state.clear(); state.append(pending); report = result; return 0;
+    }
+    let path = str(root, "/.cache.json");
+    let kind = stat_kind(path, false);
+    if kind > 1 { return 8; }
+    var rows: CachedList[>..] = []; var names: ImageName[>..] = [];
+    var original = str(""); var file = oci_watch::Entry { .. };
+    if kind == 1 {
+        if !oci_watch::fingerprint(path, original, file) || !decode_cache(original, rows, names) { return 8; }
+    }
+    let count = rows.len;
+    let prefix = str(root, "/");
+    for i in count {
+        if starts_with(rows[i].path, prefix) && ends_with(rows[i].path, ".txt") { rows[i].keep = false; }
+    }
+    for i in pending.len {
+        let item = pending[i];
+        let slot = cache_slot(rows, count, item.path);
+        if slot >= 0 { rows[slot].keep = true; }
+        if !oci_watch::ready(item) { continue; }
+        var content = str(""); var before = oci_watch::Entry { .. };
+        if !oci_watch::fingerprint(item.path, content, before) || !oci_watch::same(before, item) { result.failed += 1; continue; }
+        let restored = initial && slot >= 0 && cache_matches(rows[slot], item) && restore_pins(socket, rows[slot], names);
+        var images: Resolved[>..] = []; var details = PreloadReport { .. };
+        if !restored && preload_text(socket, content, mirrors, images, details) != 0 { result.failed += 1; continue; }
+        var after = oci_watch::Entry { .. };
+        if !oci_watch::fingerprint(item.path, content, after) || !oci_watch::same(after, item) { result.failed += 1; continue; }
+        if !oci_watch::acknowledge(pending[i], item) { return 8; }
+        if restored {
+            rows[slot].digest = item.digest[..];
+            result.restored += 1;
+        } else {
+            result.loaded += 1;
+            if kind == 1 {
+                if images.len + names.len > 65536 { return 6; }
+                let row = CachedList { path: item.path[..], size: item.size, modified: item.modified, digest: item.digest[..], start: names.len, count: images.len, .. };
+                for image in images { names.push(ImageName { image.name[..] }); }
+                if slot >= 0 { rows[slot] = row; } else { rows.push(row); }
+            }
+        }
+    }
+    if kind == 1 {
+        var data = str("");
+        if !encode_cache(rows, names, data) { return 6; }
+        if data != original {
+            var latest = str(""); var checked = oci_watch::Entry { .. };
+            if !oci_watch::fingerprint(path, latest, checked) || !oci_watch::same(file, checked) || !write_file_atomic(path, data) { return 8; }
+        }
+        result.persisted = true;
+    }
+    state.clear(); state.append(pending); report = result;
+    return if result.failed == 0 { 0 } else { 8 };
 }
