@@ -111,6 +111,31 @@ fn main() {
         let expected = if i == 0 && status == 0 { 0 } else if i == 1 && status == 5 { 7 } else if conflict && attempt == 0 { 10 } else if conflict { 11 } else { 8 };
         law(k, conflict && attempt == 0, result == 10, result == expected); k += 1;
     } } }
+    let list_names = ["a", "z", "m", "", "x\0y"];
+    for x in 5 { for state in 4 { for content in 3 { for suffix in 3 {
+        var page = str("");
+        put_record(page, "z", 1, 0, valid);
+        put_record(page, list_names[x], state, content, valid);
+        if suffix == 1 { page.pop(); }
+        if suffix == 2 { page.append("\x12\x00"); }
+        var prior: container_oci::ImageName[>..] = [];
+        prior.push(container_oci::ImageName { "previous" });
+        let rc = container_oci::pinned_names(page, prior);
+        let want = (x == 0 || x == 2) && state == 1 && content == 0 && suffix == 0;
+        let post = if want { prior.len == 2 && prior[0].value[..] == list_names[x] && prior[1].value[..] == "z" } else { rc == 8 && prior.len == 1 && prior[0].value[..] == "previous" };
+        law(k, want, rc == 0, post); k += 1;
+    } } } }
+}
+fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
+    var item = str(""); container_oci::bytes_field(item, 10, name);
+    label(item, "io.cattle.k3s.pinned", state);
+    label(item, "io.cri-containerd.pinned", 1);
+    if content != 1 {
+        var desc = str(""); container_oci::bytes_field(desc, 10, "application/vnd.oci.image.manifest.v1+json");
+        container_oci::bytes_field(desc, 18, if content == 0 { digest } else { "broken" });
+        desc.append("\x18\x03"); container_oci::bytes_field(item, 26, desc);
+    }
+    container_oci::bytes_field(page, 10, item);
 }
 fn label(raw: u8[>..]&, key: const u8[:], state: i64) {
     if state == 0 { return; }

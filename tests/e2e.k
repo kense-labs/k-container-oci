@@ -47,5 +47,18 @@ fn main() {
     var raw = str("old");
     assert(container_oci::get_image("", "localhost/image:1", raw) == 8 && raw == "old");
     assert(container_oci::alias_decision(1, 10) == 11);
+    var page = str("");
+    var descriptor = str(""); container_oci::bytes_field(descriptor, 10, target.media); container_oci::bytes_field(descriptor, 18, target.digest);
+    descriptor.append("\x18\x08");
+    var pin = str(""); container_oci::bytes_field(pin, 10, "io.cattle.k3s.pinned"); container_oci::bytes_field(pin, 18, "pinned");
+    for i in 512 {
+        var record = str(""); container_oci::bytes_field(record, 10, str("localhost/fixture:", i));
+        container_oci::bytes_field(record, 18, pin); container_oci::bytes_field(record, 26, descriptor);
+        container_oci::bytes_field(page, 10, record);
+    }
+    var batch: container_oci::ImageName[>..] = [];
+    assert(page.len > 65530 && container_oci::pinned_names(page, batch) == 0 && batch.len == 512);
+    assert(container_oci::pinned_names(page[..page.len - 1], batch) == 8 && batch.len == 512);
+    assert(container_oci::pinned_names("", batch) == 0 && batch.len == 0);
     print("E2E OK");
 }

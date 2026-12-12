@@ -50,9 +50,12 @@ fn finish(call: Call&, input: const u8[:], status: i64, out: u8[>..]&) -> i64 {
     if rc == 0 { call.phase = 2; call.status = 0; }
     return rc;
 }
+fn unary_budget(request_size: i64, limit: i64) -> bool {
+    return request_size >= 0 && request_size <= 16379 && request_size <= limit && limit <= 16777216;
+}
 // One fresh plaintext connection per call. The caller owns fd.
 fn start_h2(c: Call&, fd: i64, path: const u8[:], input: const u8[:], limit: i64, until: i64) -> i64 {
-    if limit > 65530 || path.len > 4096 || input.len > 16379 { return 3; }
+    if !unary_budget(input.len, limit) || path.len > 4096 { return 3; }
     var packet = str(""); var next = c;
     let rc = invoke_method(next, path, input, limit, packet); if rc != 0 { return rc; }
     var wire = str(""); if !oci_h2::request_bytes(path, packet, wire) { return 3; }

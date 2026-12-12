@@ -305,7 +305,7 @@ fn image_status(rc: i64, status: i64) -> i64 {
 fn image_rpc(socket: const u8[:], method: const u8[:], request: const u8[:], reply: u8[>..]&) -> i64 {
     var status: i64 = -1;
     let path = str("/containerd.services.images.v1.Images/", method);
-    let rc = oci_rpc::unix_unary(socket, path, request, 65530, 5000, reply, status);
+    let rc = oci_rpc::unix_unary(socket, path, request, 16777216, 15000, reply, status);
     return image_status(rc, status);
 }
 fn image_target(image: const u8[:], out: Descriptor&) -> bool {
@@ -380,21 +380,36 @@ fn set_pin(socket: const u8[:], name: const u8[:], enable: bool) -> i64 {
 }
 
 struct ImportReport { updated: i64 = 0, skipped: i64 = 0, failed: i64 = 0 }
+// Validate the entire filtered response before changing any remote record.
+fn pinned_names(reply: const u8[:], out: ImageName[>..]&) -> i64 {
+    if reply.len > 16777216 { return 6; }
+    var names: ImageName[>..] = [];
+    var pos = 0;
+    while pos < reply.len {
+        if names.len >= 32768 { return 6; }
+        var tag: u64 = 0; var size: u64 = 0;
+        if oci_pb::read_uint(reply, pos, tag) != 0 || tag != 10 || oci_pb::read_uint(reply, pos, size) != 0 || size > ((reply.len - pos) as u64) { return 8; }
+        if size > 1048576 { return 6; }
+        let stop = pos + (size as i64);
+        let image = reply[pos..stop];
+        let name = field(image, 1);
+        let state = pin_state(image);
+        var target = Descriptor { .. };
+        if name.len == 0 || name.len > 512 || contains(name, 0) || state < 0 || (state & 1) == 0 || !image_target(image, target) { return 8; }
+        names.push(ImageName { name });
+        pos = stop;
+    }
+    sort(names) { a, b => compare(a.value, b.value) < 0 }
+    for i in names.len { if i > 0 && names[i].value[..] == names[i - 1].value[..] { return 8; } }
+    out.clear(); out.append(names); return 0;
+}
 fn release_pins(socket: const u8[:], report: ImportReport&) -> i64 {
     var request = str(""); bytes_field(request, 10, "labels.\"io.cattle.k3s.pinned\"==pinned");
     var reply = str(""); let rc = image_rpc(socket, "List", request, reply);
     if rc != 0 { return rc; }
-    var fields: oci_pb::Field[>..] = []; var pos = 0;
-    if oci_pb::parse_message(reply, 0, fields, pos) != 0 { return 8; }
     var names: ImageName[>..] = [];
-    for f in fields {
-        if f.number != 1 || f.wire != 2 { return 8; }
-        let image = reply[f.payload..f.stop];
-        let name = field(image, 1);
-        let state = pin_state(image);
-        if name.len == 0 || name.len > 512 || state < 0 || (state & 1) == 0 { return 8; }
-        names.push(ImageName { name });
-    }
+    let parsed = pinned_names(reply, names);
+    if parsed != 0 { return parsed; }
     var result = ImportReport { .. };
     for n in names {
         let status = set_pin(socket, n.value, false);

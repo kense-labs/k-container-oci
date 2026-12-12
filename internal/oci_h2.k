@@ -119,6 +119,18 @@ fn request_bytes(path: const u8[:], packet: const u8[:], out: u8[>..]&) -> bool 
     literal(h, "content-type", "application/grpc"); literal(h, "te", "trailers"); literal(h, "containerd-namespace", "k8s.io");
     frame(out, 1, 4, 1, h); frame(out, 0, 1, 1, packet); return true;
 }
+// Each connection has a single stream. DATA consumes the same credit on both.
+fn replenish(granted: i64, received: i64, total: i64, wire: u8[>..]&) -> i64 {
+    if total < 5 || total > 16777221 || granted < 65535 || granted > max(65535, total) || received < 0 || received > granted || received > total { return -1; }
+    let remaining = granted - received;
+    if remaining > 32767 || granted >= total { return 0; }
+    let increment = min(65535 - remaining, total - granted);
+    var payload = str("");
+    for j in 4 { payload.push(((increment >> (24 - j * 8)) & 255) as u8); }
+    frame(wire, 8, 0, 0, payload);
+    frame(wire, 8, 0, 1, payload);
+    return increment;
+}
 fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, body: u8[>..]&, code: i64&) -> i64 {
     if request {
         var pre = str(""); if !read_exact(fd, until, 24, pre) { return 7; }
@@ -127,7 +139,9 @@ fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, bo
         if !send(fd, until, settings) { return 7; }
     }
     var initial = false; var settings_seen = false;
-    for i in 128 {
+    var granted = 65535;
+    let frame_limit = if request { 128 } else { 8192 };
+    for i in frame_limit {
         var h = str(""); if !read_exact(fd, until, 9, h) { return 7; }
         let n = (h[0] as i64) * 65536 + (h[1] as i64) * 256 + h[2];
         let kind = h[3]; let flags = h[4]; let stream = h[8];
@@ -161,7 +175,21 @@ fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, bo
         } else if kind == 0 {
             if !initial || stream != 1 || (flags & 8) != 0 { return 8; }
             if body.len + n > limit + 5 { return 3; }
+            if !request && body.len + n > granted { return 8; }
             body.append(part);
+            if !request && body.len >= 5 {
+                if body[0] != 0 { return 4; }
+                var size = 0;
+                for j in 4 { size = size * 256 + body[j + 1]; }
+                if size > limit { return 3; }
+                var update = str("");
+                let extra = replenish(granted, body.len, size + 5, update);
+                if extra < 0 { return 4; }
+                if extra > 0 {
+                    if !send(fd, until, update) { return 7; }
+                    granted += extra;
+                }
+            }
             if (flags & 1) != 0 { if request { return 0; } return 8; }
         } else if kind < 10 { return 8; }
     }
