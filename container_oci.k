@@ -1,4 +1,5 @@
 namespace container_oci;
+import .internal.oci_bzip;
 import .internal.oci_watch;
 import .internal.oci_civil;
 import .internal.oci_stamp;
@@ -771,6 +772,12 @@ fn cache_slot(rows: const CachedList[:], count: i64, path: const u8[:]) -> i64 {
     }
     return -1;
 }
+// Older cache entries without a hash cannot establish archive identity.
+fn can_restore(row: const CachedList&, item: const oci_watch::Entry&) -> bool {
+    if !cache_matches(row, item) { return false; }
+    if oci_watch::image_format(item.path) == 0 { return ends_with(item.path, ".txt"); }
+    return row.count > 0 && row.digest.len == 64;
+}
 // Call repeatedly with monotonic milliseconds. One owner per root.
 fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], now: i64, initial: bool, state: oci_watch::Entry[>..]&, report: ScanReport&) -> i64 {
     if root.len > 1012 || mirrors.len > 32 { return 9; }
@@ -778,7 +785,7 @@ fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], n
     var pending: oci_watch::Entry[>..] = [];
     if !initial { pending.append(state); }
     var removed: oci_watch::Entry[>..] = [];
-    let ready = oci_watch::scan_tree(root, ".txt", now, 2000, initial, pending, removed);
+    let ready = oci_watch::scan_tree(root, ".txt", now, 2000, initial, pending, removed, true);
     if ready < 0 { return if ready == -3 { 6 } else { 8 }; }
     var result = ScanReport { removed: removed.len, .. };
     for item in pending { if item.event != 0 && !oci_watch::ready(item) { result.waiting += 1; } }
@@ -796,7 +803,7 @@ fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], n
     let count = rows.len;
     let prefix = str(root, "/");
     for i in count {
-        if starts_with(rows[i].path, prefix) && ends_with(rows[i].path, ".txt") { rows[i].keep = false; }
+        if starts_with(rows[i].path, prefix) && oci_watch::supported(rows[i].path) { rows[i].keep = false; }
     }
     for i in pending.len {
         let item = pending[i];
@@ -804,12 +811,17 @@ fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], n
         if slot >= 0 { rows[slot].keep = true; }
         if !oci_watch::ready(item) { continue; }
         var content = str(""); var before = oci_watch::Entry { .. };
-        if !oci_watch::fingerprint(item.path, content, before) || !oci_watch::same(before, item) { result.failed += 1; continue; }
-        let restored = initial && slot >= 0 && cache_matches(rows[slot], item) && restore_pins(socket, rows[slot], names);
+        let archive = oci_watch::image_format(item.path) > 0;
+        let bound = if archive { 134217728 } else { 16777216 };
+        if !oci_watch::fingerprint(item.path, content, before, bound) || !oci_watch::same(before, item) { result.failed += 1; continue; }
+        let restored = initial && slot >= 0 && can_restore(rows[slot], item) && restore_pins(socket, rows[slot], names);
         var images: Resolved[>..] = []; var details = PreloadReport { .. };
-        if !restored && preload_text(socket, content, mirrors, images, details) != 0 { result.failed += 1; continue; }
+        if !restored {
+            let code = if archive { preload_archive(socket, item.path, content, bound, mirrors, images, details) } else { preload_text(socket, content, mirrors, images, details) };
+            if code != 0 { result.failed += 1; continue; }
+        }
         var after = oci_watch::Entry { .. };
-        if !oci_watch::fingerprint(item.path, content, after) || !oci_watch::same(after, item) { result.failed += 1; continue; }
+        if !oci_watch::fingerprint(item.path, content, after, bound) || !oci_watch::same(after, item) { result.failed += 1; continue; }
         if !oci_watch::acknowledge(pending[i], item) { return 8; }
         if restored {
             rows[slot].digest = item.digest[..];
@@ -839,11 +851,7 @@ fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], n
 
 fn archive_format(name: const u8[:]) -> i64 {
     var path = str(name); to_lower(path);
-    if ends_with(path, ".tar") { return 1; }
-    if ends_with(path, ".tar.gz") || ends_with(path, ".tgz") { return 2; }
-    if ends_with(path, ".tar.zst") || ends_with(path, ".tzst") { return 3; }
-    if ends_with(path, ".tar.lz4") { return 4; }
-    return 0;
+    return oci_watch::image_format(path);
 }
 fn unpack_tar(name: const u8[:], raw: const u8[:], limit: i64, data: u8[>..]&) -> bool {
     if limit < 1024 || limit > 134217728 || raw.len > 134217728 { return false; }
@@ -861,6 +869,8 @@ fn unpack_tar(name: const u8[:], raw: const u8[:], limit: i64, data: u8[>..]&) -
     } else if format == 4 {
         var entries: oci_archive_lz4::Frame[>..] = [];
         if oci_archive_lz4::expand_frame(raw, limit, 256, buf, entries, pos) != 0 { return false; }
+    } else if format == 5 {
+        if !oci_bzip::decode(raw, limit, buf) { return false; }
     } else { return false; }
     if buf.len < 1024 || buf.len % 512 != 0 { return false; }
     data.clear(); data.append(buf); return true;

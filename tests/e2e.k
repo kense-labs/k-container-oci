@@ -2,6 +2,7 @@ import std;
 import container_oci from "..";
 import container_oci.internal.oci_watch;
 import os;
+import container_oci.internal.oci_bzip;
 fn main() {
     let text = """
     {"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",
@@ -97,5 +98,19 @@ fn main() {
         assert(container_oci::preload_archive("", name, "bad", 4096, [], imported, progress) == 5);
         assert(imported.len == 0 && progress.stage == 99);
     }
+    let plain = "aaaaabbbbaaaabbbbbb0123456789";
+    let compressed: u8[58] = [66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 74, 136, 138, 33, 0, 0, 10, 201, 0, 112, 0, 127, 224, 48, 0, 32, 0, 33, 164, 105, 136, 99, 66, 152, 0, 2, 70, 184, 207, 29, 247, 230, 174, 66, 81, 176, 133, 112, 93, 201, 20, 225, 66, 65, 42, 34, 40, 132];
+    var both = str(compressed); both.append(compressed);
+    var expanded = str("keep");
+    assert(!oci_bzip::decode(both, 2 * plain.len - 1, expanded) && expanded == "keep");
+    assert(oci_bzip::decode(both, 2 * plain.len, expanded) && expanded == str(plain, plain));
+    both.push(0); assert(!oci_bzip::decode(both, 128, expanded) && expanded == str(plain, plain));
+    assert(make_dir(root) && write_file(cache, "") && write_file(list, ""));
+    let bz = str(root, "/seed.tbz"); assert(write_file(bz, compressed));
+    assert(container_oci::poll_lists("", root, [], 0, true, watch, report) == 8 && report.failed == 1 && report.loaded == 1);
+    assert(container_oci::poll_lists("", root, [], 1, false, watch, report) == 8 && report.failed == 1 && report.loaded == 0);
+    assert(delete_file(list) && delete_file(bz));
+    assert(container_oci::poll_lists("", root, [], 2, false, watch, report) == 0 && report.removed == 2);
+    assert(delete_file(cache) && delete_dir(root));
     print("E2E OK");
 }

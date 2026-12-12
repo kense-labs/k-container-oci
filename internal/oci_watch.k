@@ -25,10 +25,10 @@ struct Entry {
 fn same(a: const Entry&, b: const Entry&) -> bool {
     return a.path[..] == b.path[..] && a.size == b.size && a.modified == b.modified && a.digest[..] == b.digest[..];
 }
-fn fingerprint(path: const u8[:], content: u8[>..]&, out: Entry&) -> bool {
+fn fingerprint(path: const u8[:], content: u8[>..]&, out: Entry&, limit: i64 = 16777216) -> bool {
     if path.len == 0 || path.len > 1024 || contains(path, 0) || stat_kind(path, false) != 1 { return false; }
     let size = stat_size(path, false); let stamp = stat_mtime(path, false);
-    if size < 0 || size > 16777216 || stamp < 0 { return false; }
+    if size < 0 || size > limit || limit > 134217728 || stamp < 0 { return false; }
     let fd = os_reader::open(path); if fd == 0 { return false; } defer os_reader::close(fd);
     var data = str("");
     loop {
@@ -70,7 +70,18 @@ fn absent(root: const u8[:]) -> bool {
     for name in split(names, 10) { if name == root[slash + 1..] { return false; } }
     return true;
 }
-fn scan_tree(root: const u8[:], suffix: const u8[:], now: i64, delay: i64, initial: bool, state: Entry[>..]&, removed: Entry[>..]&) -> i64 {
+fn image_format(path: const u8[:]) -> i64 {
+    if ends_with(path, ".tar") { return 1; }
+    if ends_with(path, ".tar.gz") || ends_with(path, ".tgz") { return 2; }
+    if ends_with(path, ".tar.zst") || ends_with(path, ".tzst") { return 3; }
+    if ends_with(path, ".tar.lz4") { return 4; }
+    if ends_with(path, ".tar.bz2") || ends_with(path, ".tbz") { return 5; }
+    return 0;
+}
+fn supported(path: const u8[:]) -> bool {
+    return ends_with(path, ".txt") || image_format(path) != 0;
+}
+fn scan_tree(root: const u8[:], suffix: const u8[:], now: i64, delay: i64, initial: bool, state: Entry[>..]&, removed: Entry[>..]&, archives: bool = false) -> i64 {
     if root.len == 0 || root.len > 1024 || contains(root, 0) || ends_with(root, "/") || contains(root, 10) || suffix.len == 0 || contains(suffix, '/') || now < 0 || delay < 0 || delay > 86400000 || now > 9223372036854775807 - delay { return -1; }
     for i in state.len {
         if state[i].observed > now || (i > 0 && compare(state[i - 1].path, state[i].path) >= 0) { return -1; }
@@ -80,7 +91,7 @@ fn scan_tree(root: const u8[:], suffix: const u8[:], now: i64, delay: i64, initi
     if kind == 2 { queue.push(Folder { root, 0 }); }
     else if kind != 0 || !absent(root) { return -2; }
     var live: Entry[>..] = [];
-    var budget = 67108864; var visited = 0;
+    var budget = if archives { 536870912 } else { 67108864 }; var visited = 0;
     while queue.len > 0 {
         let dir = queue[queue.len - 1]; queue.pop();
         var names = str(""); if !list_dir(dir.path, names) { return -2; }
@@ -94,10 +105,11 @@ fn scan_tree(root: const u8[:], suffix: const u8[:], now: i64, delay: i64, initi
             if ty == 2 {
                 if dir.depth >= 32 { return -3; }
                 queue.push(Folder { path, dir.depth + 1 });
-            } else if ty == 1 && ends_with(name, suffix) {
+            } else if ty == 1 && (ends_with(name, suffix) || (archives && image_format(name) != 0)) {
                 var data = str(""); var e = Entry { .. };
-                if live.len >= 4096 || stat_size(path, false) > budget { return -3; }
-                if !fingerprint(path, data, e) { return -2; }
+                let cap = if archives && image_format(name) > 0 { 134217728 } else { 16777216 };
+                if live.len >= 4096 || stat_size(path, false) > min(cap, budget) { return -3; }
+                if !fingerprint(path, data, e, cap) { return -2; }
                 budget -= e.size; if budget < 0 { return -3; }
                 live.push(e);
             }

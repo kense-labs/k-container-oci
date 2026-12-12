@@ -2,6 +2,7 @@ import std;
 import container_oci from "..";
 import container_oci.internal.oci_watch;
 import container_oci.internal.oci_rpc;
+import container_oci.internal.oci_bzip;
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
     print(index, " ", if expected { 1 } else { 0 }, " ", if actual { 1 } else { 0 }, " ", if post { 1 } else { 0 });
 }
@@ -225,6 +226,28 @@ fn main() {
         let ok = container_oci::archive_roots(layout, index, roots);
         law(k, expected, ok, roots.len == 1 && roots[0].line == (if expected { 1 } else { 99 }) && roots[0].name[..] == (if expected { name } else { "old" })); k += 1;
     } } }
+    let paths: const u8[:][12] = ["a.txt", "a.tar", "a.tar.gz", "a.tgz", "a.tar.zst", "a.tzst", "a.tar.lz4", "a.tbz", "a.tar.bz2", "a.TBZ", "a.tar.part", "a.bz2"];
+    let types: i64[12]         = [0, 1, 2, 2, 3, 3, 4, 5, 5, 0, 0, 0];
+    for p in paths.len { for h in 3 { for n in 3 { for stale in 2 {
+        let hash = if h == 0 { "" } else if h == 1 { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+        let row = container_oci::CachedList { path: paths[p], size: 123, modified: stale, digest: hash, count: n - 1, .. };
+        let entry = oci_watch::Entry { path: paths[p], size: 123, modified: 0, digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .. };
+        let expect = stale == 0 && (if p == 0 { n >= 1 && h < 2 } else { p <= 8 && n == 2 && h == 1 });
+        law(k, expect, container_oci::can_restore(row, entry), oci_watch::supported(paths[p]) == (p <= 8) && oci_watch::image_format(paths[p]) == types[p]); k += 1;
+    } } } }
+    let plain = "aaaaabbbbaaaabbbbbb0123456789";
+    let compressed: u8[58] = [66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 74, 136, 138, 33, 0, 0, 10, 201, 0, 112, 0, 127, 224, 48, 0, 32, 0, 33, 164, 105, 136, 99, 66, 152, 0, 2, 70, 184, 207, 29, 247, 230, 174, 66, 81, 176, 133, 112, 93, 201, 20, 225, 66, 65, 42, 34, 40, 132];
+    for prefix in 59 { for extra in 3 {
+        var decoded = str("old");
+        let expect = prefix == 58 && extra >= 1;
+        let ok = oci_bzip::decode(compressed[..prefix], plain.len - 1 + extra, decoded);
+        law(k, expect, ok, decoded == (if expect { plain } else { "old" })); k += 1;
+    } }
+    for i in 32 {
+        var src = str(compressed); src[10 + i / 8] ^= (1 << (i % 8)) as u8;
+        var decoded = str("old"); let ok = oci_bzip::decode(src, 128, decoded);
+        law(k, false, ok, decoded == "old"); k += 1;
+    }
 }
 fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
     var item = str(""); container_oci::bytes_field(item, 10, name);
