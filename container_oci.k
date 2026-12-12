@@ -10,6 +10,7 @@ import .internal.crypto;
 struct Descriptor { media: u8[..128] = "", digest: u8[..71] = "", size: i64 = 0 }
 struct Manifest { config: Descriptor = Descriptor { .. }, layers: Descriptor[64] = [Descriptor { .. }; 64], count: i64 = 0 }
 fn oci_diagnostic(rc: i64) -> const u8[:] {
+    if rc == 10 { return "image already exists"; } if rc == 11 { return "no update required or competing writer won"; }
     if rc == 5 { return "invalid descriptor length or digest"; }
     if rc == 6 { return "descriptor graph exceeds budget"; }
     if rc == 7 { return "content not found"; }
@@ -261,4 +262,197 @@ fn label_sources(socket: const u8[:], target: const Descriptor&, name: const u8[
     }
     report = result;
     return if result.failed == 0 { 0 } else { 8 };
+}
+
+struct ImageName { value: u8[..512] }
+fn registry_prefix(raw: const u8[:]) -> const u8[:] {
+    let s = if ends_with(raw, "/") { raw[..raw.len - 1] } else { raw };
+    if s.len == 0 || s.len > 255 || ends_with(s, "/") { return ""; }
+    let host, path, more = split_once(s, '/');
+    if !oci_ref::registry(host) { return ""; }
+    if more { for part in split(path, '/') { if !oci_ref::component(part) { return ""; } } }
+    return s;
+}
+fn image_tag_names(name: const u8[:], digest: const u8[:], registries: const u8[:][:], out: ImageName[>..]&) -> bool {
+    if !canonical(digest) || registries.len > 32 { return false; }
+    var normalized = str(""); var parts = oci_ref::Parts { .. };
+    if oci_ref::parse_reference(name, true, normalized, parts) != 0 { return false; }
+    let full = normalized[..parts.repository_end];
+    let path = normalized[parts.registry_end + 1..parts.repository_end];
+    let tag = normalized[parts.tag_start..parts.tag_end];
+    var staged: ImageName[>..] = [];
+    staged.push(ImageName { str(full, "@", digest) });
+    for i in registries.len {
+        let prefix = registry_prefix(registries[i]);
+        if prefix.len == 0 { return false; }
+        if starts_with(full, str(prefix, "/")) { continue; }
+        var duplicate = false;
+        for j in i { if prefix == registry_prefix(registries[j]) { duplicate = true; break; } }
+        if duplicate { continue; }
+        let repo = str(prefix, "/", path);
+        if repo.len > 255 { return false; }
+        staged.push(ImageName { str(repo, ":", tag) });
+        staged.push(ImageName { str(repo, "@", digest) });
+    }
+    out.clear(); out.append(staged); return true;
+}
+fn image_status(rc: i64, status: i64) -> i64 {
+    if rc == 0 && status == 0 { return 0; }
+    if rc == 6 && status == 5 { return 7; }
+    if rc == 6 && status == 6 { return 10; }
+    return 8;
+}
+fn image_rpc(socket: const u8[:], method: const u8[:], request: const u8[:], reply: u8[>..]&) -> i64 {
+    var status: i64 = -1;
+    let path = str("/containerd.services.images.v1.Images/", method);
+    let rc = oci_rpc::unix_unary(socket, path, request, 65530, 5000, reply, status);
+    return image_status(rc, status);
+}
+fn image_target(image: const u8[:], out: Descriptor&) -> bool {
+    let raw = field(image, 3);
+    let media = field(raw, 1); let digest = field(raw, 2);
+    if media.len == 0 || media.len > 128 || !canonical(digest) { return false; }
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(raw, 0, fields, pos) != 0 { return false; }
+    var size = -1;
+    for f in fields { if f.number == 3 {
+        if f.wire != 0 || size >= 0 || f.bits > 9223372036854775807 { return false; }
+        size = f.bits as i64;
+    } }
+    if size < 1 { return false; }
+    out = Descriptor { media, digest, size }; return true;
+}
+fn get_image(socket: const u8[:], name: const u8[:], out: u8[>..]&) -> i64 {
+    if name.len == 0 || name.len > 512 || contains(name, 0) { return 9; }
+    var request = str(""); bytes_field(request, 10, name);
+    var reply = str(""); let rc = image_rpc(socket, "Get", request, reply);
+    if rc != 0 { return rc; }
+    let image = field(reply, 1);
+    var target = Descriptor { .. };
+    if field(image, 1) != name || !image_target(image, target) { return 8; }
+    out.clear(); out.append(image); return 0;
+}
+// Low bits indicate the two exact pin values. High bits indicate key presence.
+fn pin_state(image: const u8[:]) -> i64 {
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(image, 0, fields, pos) != 0 { return -1; }
+    var mask = 0;
+    for f in fields {
+        if f.number != 2 { continue; }
+        if f.wire != 2 { return -1; }
+        let entry = image[f.payload..f.stop];
+        let key = field(entry, 1);
+        if key.len == 0 { return -1; }
+        let bit = if key == "io.cattle.k3s.pinned" { 1 } else if key == "io.cri-containerd.pinned" { 2 } else { 0 };
+        if (mask & (4 * bit)) != 0 { return -1; }
+        mask |= 4 * bit;
+        if field(entry, 2) == "pinned" { mask |= bit; }
+    }
+    return mask;
+}
+fn pin_request(image: const u8[:], enable: bool, out: u8[>..]&) -> i64 {
+    let name = field(image, 1);
+    let state = pin_state(image);
+    var target = Descriptor { .. }; if name.len == 0 || state < 0 || !image_target(image, target) { return 8; }
+    if (enable && state == 15) || (!enable && (state & 1) == 0) { return 11; }
+    var changed = str(""); bytes_field(changed, 10, name); bytes_field(changed, 26, field(image, 3));
+    var mask = str("");
+    for key in ["io.cattle.k3s.pinned", "io.cri-containerd.pinned"] {
+        bytes_field(mask, 10, str("labels.", key));
+        if enable {
+            var entry = str(""); bytes_field(entry, 10, key); bytes_field(entry, 18, "pinned");
+            bytes_field(changed, 18, entry);
+        }
+    }
+    var request = str(""); bytes_field(request, 10, changed); bytes_field(request, 18, mask);
+    out.clear(); out.append(request); return 0;
+}
+fn set_pin(socket: const u8[:], name: const u8[:], enable: bool) -> i64 {
+    var image = str("");
+    let rc = get_image(socket, name, image); if rc != 0 { return rc; }
+    var request = str("");
+    let plan = pin_request(image, enable, request); if plan != 0 { return plan; }
+    var reply = str("");
+    let result = image_rpc(socket, "Update", request, reply); if result != 0 { return result; }
+    let saved = field(reply, 1);
+    if field(saved, 1) != name || pin_state(saved) != (if enable { 15 } else { 0 }) || field(field(saved, 3), 2) != field(field(image, 3), 2) { return 8; }
+    return 0;
+}
+
+struct ImportReport { updated: i64 = 0, skipped: i64 = 0, failed: i64 = 0 }
+fn release_pins(socket: const u8[:], report: ImportReport&) -> i64 {
+    var request = str(""); bytes_field(request, 10, "labels.\"io.cattle.k3s.pinned\"==pinned");
+    var reply = str(""); let rc = image_rpc(socket, "List", request, reply);
+    if rc != 0 { return rc; }
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(reply, 0, fields, pos) != 0 { return 8; }
+    var names: ImageName[>..] = [];
+    for f in fields {
+        if f.number != 1 || f.wire != 2 { return 8; }
+        let image = reply[f.payload..f.stop];
+        let name = field(image, 1);
+        let state = pin_state(image);
+        if name.len == 0 || name.len > 512 || state < 0 || (state & 1) == 0 { return 8; }
+        names.push(ImageName { name });
+    }
+    var result = ImportReport { .. };
+    for n in names {
+        let status = set_pin(socket, n.value, false);
+        if status == 0 { result.updated += 1; }
+        else if status == 11 { result.skipped += 1; }
+        else { result.failed += 1; }
+    }
+    report = result; return if result.failed == 0 { 0 } else { 8 };
+}
+fn alias_request(image: const u8[:], name: const u8[:], out: u8[>..]&) -> bool {
+    var target = Descriptor { .. };
+    if name.len == 0 || name.len > 512 || name == field(image, 1) || !image_target(image, target) || pin_state(image) < 0 { return false; }
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(image, 0, fields, pos) != 0 { return false; }
+    var alias = str(""); bytes_field(alias, 10, name);
+    for f in fields { if f.number == 2 || f.number == 3 { alias.append(image[f.start..f.stop]); } }
+    var request = str(""); bytes_field(request, 10, alias);
+    if request.len > 16379 { return false; }
+    out.clear(); out.append(request); return true;
+}
+// Only the initial conflict may lead to a guarded replacement.
+fn alias_decision(attempt: i64, rc: i64) -> i64 {
+    if attempt < 0 || attempt > 1 { return 8; }
+    if rc == 10 { return if attempt == 0 { 10 } else { 11 }; }
+    return rc;
+}
+fn bind_alias(socket: const u8[:], image: const u8[:], name: const u8[:]) -> i64 {
+    var request = str(""); if !alias_request(image, name, request) { return 9; }
+    for attempt in 2 {
+        var reply = str("");
+        let status = image_rpc(socket, "Create", request, reply);
+        let decision = alias_decision(attempt, status);
+        if decision == 0 {
+            let saved = field(reply, 1);
+            if field(saved, 1) != name || field(field(saved, 3), 2) != field(field(image, 3), 2) || pin_state(saved) != pin_state(image) { return 8; }
+            return 0;
+        }
+        if decision != 10 { return decision; }
+        var previous = str("");
+        let rc = get_image(socket, name, previous); if rc != 0 { return rc; }
+        var remove = str(""); bytes_field(remove, 10, name); bytes_field(remove, 26, field(previous, 3));
+        var empty = str("");
+        let deleted = image_rpc(socket, "Delete", remove, empty);
+        if deleted != 0 { return deleted; }
+    }
+    return 8;
+}
+fn retag(socket: const u8[:], name: const u8[:], registries: const u8[:][:], report: ImportReport&) -> i64 {
+    var image = str("");
+    let rc = get_image(socket, name, image); if rc != 0 { return rc; }
+    var names: ImageName[>..] = [];
+    if !image_tag_names(name, field(field(image, 3), 2), registries, names) { return 9; }
+    var result = ImportReport { .. };
+    for alias in names {
+        let status = bind_alias(socket, image, alias.value);
+        if status == 0 { result.updated += 1; }
+        else if status == 11 { result.skipped += 1; }
+        else { result.failed += 1; }
+    }
+    report = result; return if result.failed == 0 { 0 } else { 8 };
 }

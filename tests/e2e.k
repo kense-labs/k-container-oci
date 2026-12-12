@@ -39,5 +39,13 @@ fn main() {
     assert(!container_oci::has_source(req, target.digest, "localhost", "wrong"));
     assert(!container_oci::source_request(target.digest, "localhost/test/image", ["example.org"], req));
     assert(container_oci::has_source(req, target.digest, "example.org:5000", "test/image"));
+    var aliases: container_oci::ImageName[>..] = [];
+    assert(container_oci::image_tag_names("nginx:1.29.4", target.digest, ["registry.example.com/", "registry.example.com"], aliases));
+    assert(aliases.len == 3 && aliases[1].value[..] == "registry.example.com/library/nginx:1.29.4");
+    assert(!container_oci::image_tag_names(str("nginx@", target.digest[..]), target.digest, ["registry.example.com"], aliases) && aliases.len == 3);
+    assert(container_oci::image_tag_names("registry.example.com/mirror/library/nginx:1", target.digest, ["registry.example.com/mirror"], aliases) && aliases.len == 1);
+    var raw = str("old");
+    assert(container_oci::get_image("", "localhost/image:1", raw) == 8 && raw == "old");
+    assert(container_oci::alias_decision(1, 10) == 11);
     print("E2E OK");
 }

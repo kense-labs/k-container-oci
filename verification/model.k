@@ -66,4 +66,56 @@ fn main() {
         }
         law(k, x < 2 && y == 0, ok, post); k += 1;
     } }
+    let repos = ["docker.io/library/nginx", "reg.test/mirror/x", "reg.test/mirrored/x", "reg.test/mirror/mirror/x"];
+    let paths = ["library/nginx", "mirror/x", "mirrored/x", "mirror/mirror/x"];
+    let registries = ["reg.test", "reg.test/mirror", "reg.test/mirror/", "else.test/cache", "bad//part", "bad/../path"];
+    for i in 4 { for j in 6 {
+        var names_out: container_oci::ImageName[>..] = [];
+        names_out.push(container_oci::ImageName { "old" });
+        let ok = container_oci::image_tag_names(str(repos[i], ":1"), valid, [registries[j], registries[j]], names_out);
+        let skip = (i != 0 && j == 0) || ((i == 1 || i == 3) && (j == 1 || j == 2));
+        var post = names_out.len == 1 && names_out[0].value[..] == "old";
+        if ok {
+            post = names_out.len == (if skip { 1 } else { 3 }) && names_out[0].value[..] == str(repos[i], "@", valid);
+            if !skip {
+                let base = str(if j == 2 { "reg.test/mirror" } else { registries[j] }, "/", paths[i]);
+                post = post && names_out[1].value[..] == str(base, ":1") && names_out[2].value[..] == str(base, "@", valid);
+            }
+        }
+        law(k, j < 4, ok, post); k += 1;
+    } }
+    for a in 4 { for b in 4 { for mode in 2 {
+        var raw = str(""); container_oci::bytes_field(raw, 10, "localhost/image:v1");
+        var desc = str(""); container_oci::bytes_field(desc, 10, "application/vnd.oci.image.manifest.v1+json");
+        container_oci::bytes_field(desc, 18, valid); desc.push(24); desc.push(3);
+        container_oci::bytes_field(raw, 26, desc);
+        label(raw, "io.cattle.k3s.pinned", a); label(raw, "io.cri-containerd.pinned", b);
+        var update = str("unchanged");
+        let rc = container_oci::pin_request(raw, mode == 1, update);
+        let duplicate = a == 3 || b == 3;
+        let ignore = if mode == 1 { a == 1 && b == 1 } else { a != 1 };
+        let expected = if duplicate { 8 } else if ignore { 11 } else { 0 };
+        var post = rc == expected && update == "unchanged";
+        if rc == 0 {
+            let payload = container_oci::field(update, 1);
+            let fields = container_oci::field(update, 2);
+            post = container_oci::field(payload, 3) == desc && container_oci::field(payload, 1) == "localhost/image:v1" && container_oci::pin_state(payload) == (if mode == 1 { 15 } else { 0 }) && fields == "\x0a\x1blabels.io.cattle.k3s.pinned\x0a\x1flabels.io.cri-containerd.pinned";
+        }
+        law(k, expected == 0, rc == 0, post); k += 1;
+    } } }
+    let transport = [0, 6, 7];
+    for i in 3 { for status in 17 { for attempt in 2 {
+        let code = container_oci::image_status(transport[i], status);
+        let result = container_oci::alias_decision(attempt, code);
+        let conflict = i == 1 && status == 6;
+        let expected = if i == 0 && status == 0 { 0 } else if i == 1 && status == 5 { 7 } else if conflict && attempt == 0 { 10 } else if conflict { 11 } else { 8 };
+        law(k, conflict && attempt == 0, result == 10, result == expected); k += 1;
+    } } }
+}
+fn label(raw: u8[>..]&, key: const u8[:], state: i64) {
+    if state == 0 { return; }
+    var entry = str(""); container_oci::bytes_field(entry, 10, key);
+    container_oci::bytes_field(entry, 18, if state == 2 { "custom" } else { "pinned" });
+    container_oci::bytes_field(raw, 18, entry);
+    if state == 3 { container_oci::bytes_field(raw, 18, entry); }
 }
