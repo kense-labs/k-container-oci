@@ -6,6 +6,12 @@ import json;
 import .internal.oci_pb;
 import .internal.oci_rpc;
 import .internal.oci_ref;
+import net;
+import .internal.oci_h2;
+import .internal.oci_archive_tar;
+import .internal.oci_archive_gzip;
+import .internal.oci_archive_zstd;
+import .internal.oci_archive_lz4;
 import std;
 import os;
 import .internal.val;
@@ -590,6 +596,9 @@ fn preload_text(socket: const u8[:], text: const u8[:], mirrors: const u8[:][:],
     var result = PreloadReport { .. }; var images: Resolved[>..] = [];
     let rc = pre_pull(socket, text, images, result);
     if rc != 0 { report = result; return rc; }
+    return publish_preload(socket, mirrors, images, result, out, report);
+}
+fn publish_preload(socket: const u8[:], mirrors: const u8[:][:], images: const Resolved[:], result: PreloadReport&, out: Resolved[>..]&, report: PreloadReport&) -> i64 {
     loop {
         let stage = next_stage(result.stage, result.failed);
         if stage == 0 { report = result; return 8; }
@@ -826,4 +835,217 @@ fn poll_lists(socket: const u8[:], root: const u8[:], mirrors: const u8[:][:], n
     }
     state.clear(); state.append(pending); report = result;
     return if result.failed == 0 { 0 } else { 8 };
+}
+
+fn archive_format(name: const u8[:]) -> i64 {
+    var path = str(name); to_lower(path);
+    if ends_with(path, ".tar") { return 1; }
+    if ends_with(path, ".tar.gz") || ends_with(path, ".tgz") { return 2; }
+    if ends_with(path, ".tar.zst") || ends_with(path, ".tzst") { return 3; }
+    if ends_with(path, ".tar.lz4") { return 4; }
+    return 0;
+}
+fn unpack_tar(name: const u8[:], raw: const u8[:], limit: i64, data: u8[>..]&) -> bool {
+    if limit < 1024 || limit > 134217728 || raw.len > 134217728 { return false; }
+    let format = archive_format(name);
+    var buf = str(""); var pos = 0;
+    if format == 1 {
+        if raw.len > limit { return false; }
+        buf.append(raw);
+    } else if format == 2 {
+        var entries: oci_archive_gzip::Member[>..] = [];
+        if oci_archive_gzip::inflate_bytes(raw, limit, 256, buf, entries, pos) != 0 { return false; }
+    } else if format == 3 {
+        var entries: oci_archive_zstd::Frame[>..] = [];
+        if oci_archive_zstd::decompress_block(raw, limit, 256, buf, entries, pos) != 0 { return false; }
+    } else if format == 4 {
+        var entries: oci_archive_lz4::Frame[>..] = [];
+        if oci_archive_lz4::expand_frame(raw, limit, 256, buf, entries, pos) != 0 { return false; }
+    } else { return false; }
+    if buf.len < 1024 || buf.len % 512 != 0 { return false; }
+    data.clear(); data.append(buf); return true;
+}
+fn number_field(data: const u8[:], key: i64) -> i64 {
+    var pos = 0; var fields: oci_pb::Field[>..] = [];
+    if oci_pb::parse_message(data, 0, fields, pos) != 0 { return -1; }
+    var value = -1;
+    for f in fields { if f.number == key {
+        if value != -1 || f.wire != 0 || f.bits > 9223372036854775807 { return -1; }
+        value = f.bits as i64;
+    } }
+    return value;
+}
+// The pinned server sends a final status message repeating the last write reply.
+fn write_ack(packet: const u8[:], stop: i64, total: i64, digest: const u8[:]) -> bool {
+    if packet.len < 5 || stop <= 0 || stop > total || !canonical(digest) { return false; }
+    var n = 0; for i in 4 { n = n * 256 + packet[i + 1]; }
+    let width = 5 + n;
+    if packet.len != width && (packet.len != 2 * width || packet[..width] != packet[width..]) { return false; }
+    var reply = str("");
+    if oci_rpc::decode(packet[..width], 4096, reply) != 0 { return false; }
+    let final = stop == total;
+    let hash = field(reply, 6);
+    return number_field(reply, 1) == (if final { 2 } else { 1 }) && number_field(reply, 4) == stop && canonical(hash) && (!final || hash == digest);
+}
+fn send_chunk(socket: const u8[:], lease: const u8[:], request: const u8[:], reply: u8[>..]&) -> i64 {
+    let fd = net::connect_unix(socket); if fd <= 0 { return 8; } defer net::close(fd);
+    let until = oci_h2::deadline(15000);
+    var packet = str(""); var wire = str("");
+    if oci_rpc::encode(request, 16379, packet) != 0 || !oci_h2::request_bytes("/containerd.services.content.v1.Content/Write", packet, wire, lease) { return 6; }
+    if !oci_h2::send(fd, until, wire) { return 8; }
+    var code = -1;
+    if oci_h2::receive(fd, until, false, "", 8192, reply, code, true) != 0 { return 8; }
+    return if code == 0 { 0 } else if code == 6 { 10 } else { 8 };
+}
+fn ingest_blob(socket: const u8[:], lease: const u8[:], desc: const Descriptor&, data: const u8[:]) -> i64 {
+    if desc.size <= 0 || !verify_blob(desc, data) { return 5; }
+    let ref = str(lease, "-", desc.digest[7..]);
+    var start = 0;
+    while start < data.len {
+        let stop = min(start + 15360, data.len);
+        var request = str(""); request.push(8); request.push(if stop == data.len { 2 as u8 } else { 1 as u8 });
+        bytes_field(request, 18, ref);
+        request.push(24); oci_pb::put(request, data.len as u64);
+        bytes_field(request, 34, desc.digest);
+        request.push(40); oci_pb::put(request, start as u64);
+        bytes_field(request, 50, data[start..stop]);
+        var packet = str("");
+        let rc = send_chunk(socket, lease, request, packet);
+        if rc == 10 {
+            var query = str(""); bytes_field(query, 10, desc.digest);
+            var found = str("");
+            if content_rpc(socket, "Info", query, found) != 0 { return 8; }
+            let info = field(found, 1);
+            return if field(info, 1) == desc.digest[..] && number_field(info, 2) == desc.size { 0 } else { 8 };
+        }
+        if rc != 0 || !write_ack(packet, stop, data.len, desc.digest) {
+            var abort = str(""); bytes_field(abort, 10, ref); var empty = str("");
+            let ignored = content_rpc(socket, "Abort", abort, empty);
+            return 8;
+        }
+        start = stop;
+    }
+    return 0;
+}
+struct Stored { desc: Descriptor, start: i64 }
+fn archive_roots(layout: const u8[:], index: const u8[:], images: Resolved[>..]&) -> bool {
+    if layout.len > 4096 || index.len > 1048576 { return false; }
+    var nodes: json::Node[>..] = []; var buf = str("");
+    let doc, err = json::parse(layout, nodes, buf);
+    if err.len != 0 || !unique_object(doc) { return false; }
+    let version, valid = json::as_string(json::member(doc, "imageLayoutVersion"));
+    if !valid || version != "1.0.0" { return false; }
+    var refs: Descriptor[>..] = [];
+    let root = describe("application/vnd.oci.image.index.v1+json", index);
+    if children(root, index, refs) != 0 || refs.len == 0 { return false; }
+    var tree: json::Node[>..] = []; var text = str("");
+    let obj, error = json::parse(index, tree, text);
+    if error.len > 0 { return false; }
+    let list = json::member(obj, "manifests"); guard list else { return false; }
+    var item = list.first; var tagged: Resolved[>..] = [];
+    while item {
+        let ann = json::member(item, "annotations");
+        if !unique_object(ann) { return false; }
+        let key = if json::member(ann, "io.containerd.image.name") { "io.containerd.image.name" } else { "org.opencontainers.image.ref.name" };
+        let name, ok = json::as_string(json::member(ann, key));
+        var normalized = str(""); var parts = oci_ref::Parts { .. };
+        if !ok || name.len > 512 || oci_ref::parse_reference(name, true, normalized, parts) != 0 || normalized != name || parts.tag_start == 0 || parts.digest_start != 0 { return false; }
+        for prior in tagged { if prior.name[..] == name { return false; } }
+        let target = refs[tagged.len];
+        if kind_of(target.media) == 0 { return false; }
+        tagged.push(Resolved { name, target, tagged.len + 1 }); item .= item.next;
+    }
+    images.clear(); images.append(tagged); return true;
+}
+fn archive_plan(data: const u8[:], images: Resolved[>..]&, blobs: Stored[>..]&) -> bool {
+    var entries: oci_archive_tar::Member[>..] = [];
+    if data.len > 134217728 || !oci_archive_tar::catalog(data, data.len, 8192, entries) { return false; }
+    let a = oci_archive_tar::lookup(entries, "oci-layout");
+    let b = oci_archive_tar::lookup(entries, "index.json");
+    if a < 0 || b < 0 { return false; }
+    let layout = entries[a]; let index = entries[b];
+    var roots: Resolved[>..] = [];
+    if !archive_roots(data[layout.start..layout.start + layout.size], data[index.start..index.start + index.size], roots) { return false; }
+    var plan: Stored[>..] = []; var pending: Pending[>..] = [];
+    for root in roots { pending.push(Pending { root.target, 0 }); }
+    var visits = 0;
+    while pending.len > 0 {
+        let next = pending[pending.len - 1]; pending.pop(); visits += 1;
+        let desc = next.desc;
+        if next.depth > 16 || desc.size <= 0 { return false; }
+        var seen = false;
+        for prev in plan { if prev.desc.digest[..] == desc.digest[..] {
+            if prev.desc.media[..] != desc.media[..] || prev.desc.size != desc.size { return false; }
+            seen = true; break;
+        } }
+        if seen { continue; }
+        let slot = oci_archive_tar::lookup(entries, str("blobs/sha256/", desc.digest[7..]));
+        if slot < 0 { return false; }
+        let e = entries[slot]; let bytes = data[e.start..e.start + e.size];
+        if e.directory || !verify_blob(desc, bytes) { return false; }
+        plan.push(Stored { desc, e.start });
+        if kind_of(desc.media) != 0 {
+            var refs: Descriptor[>..] = [];
+            if children(desc, bytes, refs) != 0 || refs.len == 0 || visits + pending.len + refs.len > 4096 { return false; }
+            for child in refs {
+                if kind_of(desc.media) == 1 && kind_of(child.media) == 0 { return false; }
+                pending.push(Pending { child, next.depth + 1 });
+            }
+        }
+    }
+    images.clear(); images.append(roots); blobs.clear(); blobs.append(plan); return true;
+}
+fn link_children(socket: const u8[:], desc: const Descriptor&, bytes: const u8[:]) -> bool {
+    let kind = kind_of(desc.media);
+    if kind == 0 { return true; }
+    var refs: Descriptor[>..] = [];
+    if children(desc, bytes, refs) != 0 { return false; }
+    for i in refs.len {
+        let suffix = if kind == 1 { str("m.", i) } else if i == 0 { str("config") } else { str("l.", i - 1) };
+        let key = str("containerd.io/gc.ref.content.", suffix);
+        var info = str(""); bytes_field(info, 10, desc.digest);
+        var pair = str(""); bytes_field(pair, 10, key); bytes_field(pair, 18, refs[i].digest);
+        bytes_field(info, 42, pair);
+        var mask = str(""); bytes_field(mask, 10, str("labels.", key));
+        var req = str(""); bytes_field(req, 10, info); bytes_field(req, 18, mask);
+        var reply = str("");
+        if content_rpc(socket, "Update", req, reply) != 0 || field(field(reply, 1), 1) != desc.digest[..] { return false; }
+    }
+    return true;
+}
+fn put_image(socket: const u8[:], item: const Resolved&) -> bool {
+    var image = str(""); bytes_field(image, 10, item.name);
+    var d = str(""); bytes_field(d, 10, item.target.media); bytes_field(d, 18, item.target.digest);
+    d.push(24); oci_pb::put(d, item.target.size as u64); bytes_field(image, 26, d);
+    var req = str(""); bytes_field(req, 10, image); var reply = str("");
+    var rc = image_rpc(socket, "Create", req, reply);
+    if rc == 10 {
+        var mask = str(""); bytes_field(mask, 10, "target"); bytes_field(req, 18, mask);
+        reply.clear(); rc = image_rpc(socket, "Update", req, reply);
+    }
+    var saved = Descriptor { .. }; let raw = field(reply, 1);
+    return rc == 0 && field(raw, 1) == item.name[..] && image_target(raw, saved) && saved.digest[..] == item.target.digest[..] && saved.size == item.target.size && saved.media[..] == item.target.media[..];
+}
+fn preload_archive(socket: const u8[:], name: const u8[:], raw: const u8[:], limit: i64, mirrors: const u8[:][:], out: Resolved[>..]&, report: PreloadReport&) -> i64 {
+    var data = str(""); var images: Resolved[>..] = []; var plan: Stored[>..] = [];
+    if mirrors.len > 32 || !unpack_tar(name, raw, limit, data) || !archive_plan(data, images, plan) { return 5; }
+    var created = str("");
+    if lease_call(socket, "Create", "", created) != 0 { return 8; }
+    let lease = field(field(created, 1), 1);
+    if lease.len == 0 { return 8; }
+    var result = PreloadReport { stage: 1, .. };
+    for i in plan.len {
+        let blob = plan[plan.len - 1 - i]; let bytes = data[blob.start..blob.start + blob.desc.size];
+        if ingest_blob(socket, lease, blob.desc, bytes) != 0 || !link_children(socket, blob.desc, bytes) { result.failed = 1; break; }
+    }
+    if result.failed == 0 {
+        for item in images {
+            if !put_image(socket, item) { fail_line(item.line, result); break; }
+            result.resolved += 1;
+        }
+    }
+    var release = str(""); bytes_field(release, 10, lease); var empty = str("");
+    if lease_call(socket, "Delete", release, empty) != 0 { result.failed += 1; }
+    if result.failed > 0 { report = result; return 8; }
+    return publish_preload(socket, mirrors, images, result, out, report);
 }

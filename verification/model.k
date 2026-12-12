@@ -1,6 +1,7 @@
 import std;
 import container_oci from "..";
 import container_oci.internal.oci_watch;
+import container_oci.internal.oci_rpc;
 fn law(index: i64, expected: bool, actual: bool, post: bool) {
     print(index, " ", if expected { 1 } else { 0 }, " ", if actual { 1 } else { 0 }, " ", if post { 1 } else { 0 });
 }
@@ -198,6 +199,32 @@ fn main() {
         }
         law(k, want, reuse, post); k += 1;
     } } } }
+    for final in 2 { for action in 3 { for delta in 3 { for wrong in 2 { for repeat in 4 {
+        var msg = str(""); msg.push(8); msg.push(action as u8); msg.push(32); msg.push((delta + 1) as u8);
+        let digest = str(valid); var returned = str(valid); if wrong == 1 { returned[7] = '0'; }
+        container_oci::bytes_field(msg, 50, returned);
+        var wire = str(""); assert(oci_rpc::encode(msg, 4096, wire) == 0);
+        var packet = str(wire);
+        if repeat > 0 { packet.append(wire); }
+        if repeat == 2 { packet[packet.len - 1] = 'a'; }
+        if repeat == 3 { packet.append(wire); }
+        let expected = repeat < 2 && action == final + 1 && delta == 1 && (final == 0 || wrong == 0);
+        let ok = container_oci::write_ack(packet, 2, 3 - final, digest);
+        law(k, expected, ok, digest == valid); k += 1;
+    } } } } }
+    let names: const u8[:][5] = ["localhost/kense/pause:1", "pause:1", "localhost/kense/pause", "localhost/UP:1", ""];
+    for version in 2 { for copies in 3 { for name in names {
+        let layout = str("{\"imageLayoutVersion\":\"1.0.", version, "\"}");
+        let one = str("{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"", valid, "\",\"size\":3,\"annotations\":{\"io.containerd.image.name\":\"", name, "\"}}");
+        var index = str("{\"schemaVersion\":2,\"manifests\":[");
+        for n in copies { if n > 0 { index.push(44); } index.append(one); }
+        index.append("]}");
+        var roots: container_oci::Resolved[>..] = [];
+        roots.push(container_oci::Resolved { "old", container_oci::Descriptor { .. }, 99 });
+        let expected = version == 0 && copies == 1 && name == names[0];
+        let ok = container_oci::archive_roots(layout, index, roots);
+        law(k, expected, ok, roots.len == 1 && roots[0].line == (if expected { 1 } else { 99 }) && roots[0].name[..] == (if expected { name } else { "old" })); k += 1;
+    } } }
 }
 fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
     var item = str(""); container_oci::bytes_field(item, 10, name);

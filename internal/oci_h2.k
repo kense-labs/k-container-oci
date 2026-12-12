@@ -111,12 +111,13 @@ fn read_exact(fd: i64, until: i64, n: i64, out: u8[>..]&) -> bool {
     }
     return true;
 }
-fn request_bytes(path: const u8[:], packet: const u8[:], out: u8[>..]&) -> bool {
+fn request_bytes(path: const u8[:], packet: const u8[:], out: u8[>..]&, lease: const u8[:] = "") -> bool {
     if packet.len > 16384 || path.len > 4096 { return false; }
     out.append("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     frame(out, 4, 0, 0, "\0\x01\0\0\0\0");
     var h = str("\x83\x86"); literal(h, ":path", path); literal(h, ":authority", "localhost");
     literal(h, "content-type", "application/grpc"); literal(h, "te", "trailers"); literal(h, "containerd-namespace", "k8s.io");
+    if lease.len > 0 { literal(h, "containerd-lease", lease); }
     frame(out, 1, 4, 1, h); frame(out, 0, 1, 1, packet); return true;
 }
 // Each connection has a single stream. DATA consumes the same credit on both.
@@ -131,7 +132,7 @@ fn replenish(granted: i64, received: i64, total: i64, wire: u8[>..]&) -> i64 {
     frame(wire, 8, 0, 1, payload);
     return increment;
 }
-fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, body: u8[>..]&, code: i64&) -> i64 {
+fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, body: u8[>..]&, code: i64&, paired: bool = false) -> i64 {
     if request {
         var pre = str(""); if !read_exact(fd, until, 24, pre) { return 7; }
         if pre[..] != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return 8; }
@@ -177,7 +178,7 @@ fn receive(fd: i64, until: i64, request: bool, path: const u8[:], limit: i64, bo
             if body.len + n > limit + 5 { return 3; }
             if !request && body.len + n > granted { return 8; }
             body.append(part);
-            if !request && body.len >= 5 {
+            if !request && !paired && body.len >= 5 {
                 if body[0] != 0 { return 4; }
                 var size = 0;
                 for j in 4 { size = size * 256 + body[j + 1]; }

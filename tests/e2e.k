@@ -88,5 +88,14 @@ fn main() {
     assert(write_file_atomic(cache, snapshot));
     assert(container_oci::poll_lists("", root, ["mirror.test"], 2, false, watch, report) == 0 && report.removed == 1 && watch.len == 0);
     assert(delete_file(cache) && delete_dir(root));
+    var imported: container_oci::Resolved[>..] = [];
+    var progress = container_oci::PreloadReport { stage: 99, .. };
+    let formats: const u8[:][7] = ["a.tar", "a.TGZ", "a.tar.gz", "a.tzst", "a.tar.zst", "a.tar.lz4", "a.tbz"];
+    for name in formats {
+        var untouched = str("old");
+        assert(!container_oci::unpack_tar(name, "bad", 4096, untouched) && untouched == "old");
+        assert(container_oci::preload_archive("", name, "bad", 4096, [], imported, progress) == 5);
+        assert(imported.len == 0 && progress.stage == 99);
+    }
     print("E2E OK");
 }
