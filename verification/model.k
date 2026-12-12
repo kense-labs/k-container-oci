@@ -125,6 +125,57 @@ fn main() {
         let post = if want { prior.len == 2 && prior[0].value[..] == list_names[x] && prior[1].value[..] == "z" } else { rc == 8 && prior.len == 1 && prior[0].value[..] == "previous" };
         law(k, want, rc == 0, post); k += 1;
     } } } }
+    let keys = ["k3s", "k3s-other", "K3S", "", "other"];
+    for i in 5 { for j in 5 { for bad in 2 {
+        var data = str("");
+        for id in [keys[i], keys[j]] {
+            var lease = str(""); container_oci::bytes_field(lease, 10, id);
+            container_oci::bytes_field(data, 10, lease);
+        }
+        if bad == 1 { data.pop(); }
+        let invalid = bad == 1 || i == 3 || j == 3 || (i == 0 && j == 0);
+        let want = if invalid { -1 } else if i == 0 || j == 0 { 1 } else { 0 };
+        let actual = container_oci::legacy_lease(data);
+        law(k, want == 1, actual == 1, actual == want); k += 1;
+    } } }
+    let statuses = [0, 7, 8, 10];
+    for status in statuses { for count in 4 { for fault in 5 {
+        var image = str("");
+        container_oci::bytes_field(image, 10, valid);
+        for t in count {
+            let name: u8[>..] = if fault == 1 && t == count - 1 { "" } else if fault == 2 && t == count - 1 { "bad\0tag" } else { str("reg.test/image:", t) };
+            container_oci::bytes_field(image, 18, name);
+        }
+        container_oci::bytes_field(image, 26, "reg.test/image@digest");
+        var raw = str(""); container_oci::bytes_field(raw, 10, image);
+        if fault == 3 { raw.pop(); }
+        if fault == 4 { container_oci::bytes_field(raw, 10, image); }
+        var tags: container_oci::ImageName[>..] = [];
+        tags.push(container_oci::ImageName { "previous" });
+        let hit = container_oci::cache_tags(status, raw, tags);
+        let want = status == 0 && count > 0 && fault == 0;
+        var post = tags.len == 1 && tags[0].value[..] == "previous";
+        if want {
+            post = tags.len == count;
+            for i in tags.len { post = post && tags[i].value[..] == str("reg.test/image:", i); }
+        }
+        law(k, want, hit, post); k += 1;
+    } } }
+    for stage in 7 { for errors in [-1, 0, 1, 3] {
+        let transitions = [0, 2, 3, 4, 5, 0, 0];
+        let expected = if errors == 0 { transitions[stage] } else { 0 };
+        let actual = container_oci::next_stage(stage, errors);
+        law(k, expected != 0, actual != 0, expected == actual); k += 1;
+    } }
+    let spellings = ["nginx", "nginx:1", "localhost:5000/r:tag", "bad ref", "a/b:", "", "reg.test/A:1", "bad@sha256:12"];
+    for x in 8 { for ws in ["", " \t", "　", " "] {
+        let line = str(ws, spellings[x], ws);
+        let value = container_oci::trim_name(line);
+        var request = str("previous");
+        let ok = container_oci::cri_request(value, request);
+        let post = if x < 3 { container_oci::field(container_oci::field(request, 1), 1) == spellings[x] } else { request == "previous" };
+        law(k, x < 3, ok, post && value == spellings[x]); k += 1;
+    } }
 }
 fn put_record(page: u8[>..]&, name: const u8[:], state: i64, content: i64, digest: const u8[:]) {
     var item = str(""); container_oci::bytes_field(item, 10, name);

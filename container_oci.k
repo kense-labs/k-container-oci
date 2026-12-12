@@ -220,6 +220,10 @@ fn has_source(reply: const u8[:], digest: const u8[:], registry: const u8[:], re
     return found;
 }
 fn source_request(digest: const u8[:], name: const u8[:], mirrors: const u8[:][:], out: u8[>..]&) -> bool {
+    for m in mirrors { if !oci_ref::registry(m) { return false; } }
+    return prefix_request(digest, name, mirrors, out);
+}
+fn prefix_request(digest: const u8[:], name: const u8[:], mirrors: const u8[:][:], out: u8[>..]&) -> bool {
     if !canonical(digest) || mirrors.len > 32 { return false; }
     var normalized = str(""); var parts = oci_ref::Parts { .. };
     if oci_ref::parse_reference(name, true, normalized, parts) != 0 { return false; }
@@ -227,10 +231,10 @@ fn source_request(digest: const u8[:], name: const u8[:], mirrors: const u8[:][:
     let origin = normalized[..parts.registry_end];
     var info = str(""); var mask = str(""); bytes_field(info, 10, digest);
     for i in mirrors.len + 1 {
-        let registry = if i == 0 { origin } else { mirrors[i - 1] };
-        if registry.len > 255 || !oci_ref::registry(registry) { return false; }
+        let registry = if i == 0 { origin } else { registry_prefix(mirrors[i - 1]) };
+        if registry.len == 0 || registry.len > 255 { return false; }
         var duplicate = i > 0 && registry == origin;
-        if i > 1 { for j in i - 1 { if registry == mirrors[j] { duplicate = true; } } }
+        if i > 1 { for j in i - 1 { if registry == registry_prefix(mirrors[j]) { duplicate = true; } } }
         if duplicate { continue; }
         let key = str("containerd.io/distribution.source.", registry);
         var pair = str(""); bytes_field(pair, 10, key); bytes_field(pair, 18, repo);
@@ -244,7 +248,7 @@ struct Applied { updated: i64 = 0, missing: i64 = 0, failed: i64 = 0 }
 fn label_sources(socket: const u8[:], target: const Descriptor&, name: const u8[:], mirrors: const u8[:][:], report: Applied&) -> i64 {
     var normalized = str(""); var parts = oci_ref::Parts { .. };
     var request = str("");
-    if !source_request(target.digest, name, mirrors, request) || oci_ref::parse_reference(name, true, normalized, parts) != 0 { return 9; }
+    if !prefix_request(target.digest, name, mirrors, request) || oci_ref::parse_reference(name, true, normalized, parts) != 0 { return 9; }
     let repo = normalized[parts.registry_end + 1..parts.repository_end];
     var targets: Descriptor[>..] = [];
     let rc = get_digests(socket, target, targets);
@@ -252,12 +256,12 @@ fn label_sources(socket: const u8[:], target: const Descriptor&, name: const u8[
     var result = Applied { .. };
     for i in targets.len {
         let digest = targets[i].digest;
-        if !source_request(digest, name, mirrors, request) { return 9; }
+        if !prefix_request(digest, name, mirrors, request) { return 9; }
         var reply = str("");
         let status = content_rpc(socket, "Update", request, reply);
         if status == 7 { result.missing += 1; continue; }
         var ok = status == 0 && has_source(reply, digest, normalized[..parts.registry_end], repo);
-        for m in mirrors { if !has_source(reply, digest, m, repo) { ok = false; } }
+        for m in mirrors { if !has_source(reply, digest, registry_prefix(m), repo) { ok = false; } }
         if ok { result.updated += 1; } else { result.failed += 1; }
     }
     report = result;
@@ -470,4 +474,181 @@ fn retag(socket: const u8[:], name: const u8[:], registries: const u8[:][:], rep
         else { result.failed += 1; }
     }
     report = result; return if result.failed == 0 { 0 } else { 8 };
+}
+fn space_width(s: const u8[:]) -> i64 {
+    if s.len == 0 { return 0; }
+    if s[0] == 32 || (s[0] >= 9 && s[0] <= 13) { return 1; }
+    if s.len < 2 { return 0; }
+    if s[0] == 194 && (s[1] == 133 || s[1] == 160) { return 2; }
+    if s.len < 3 { return 0; }
+    if s[0] == 225 && s[1] == 154 && s[2] == 128 { return 3; }
+    if s[0] == 227 && s[1] == 128 && s[2] == 128 { return 3; }
+    if s[0] == 226 {
+        if s[1] == 129 && s[2] == 159 { return 3; }
+        if s[1] == 128 && ((s[2] >= 128 && s[2] <= 138) || s[2] == 168 || s[2] == 169 || s[2] == 175) { return 3; }
+    }
+    return 0;
+}
+fn trim_name(s: const u8[:]) -> const u8[:] {
+    var start = 0; var end = 0; var i = 0;
+    while i < s.len {
+        let width = space_width(s[i..]);
+        if width == 0 { i += 1; end = i; }
+        else { i += width; if end == 0 { start = i; } }
+    }
+    if start >= end { return ""; }
+    return s[start..end];
+}
+struct PreloadReport {
+    ignored: i64 = 0, hits: i64 = 0, pulled: i64 = 0, resolved: i64 = 0,
+    failed:  i64 = 0, first_line: i64 = 0, stage: i64 = 0,
+}
+struct Resolved { name: u8[..512], target: Descriptor, line: i64 }
+fn fail_line(line: i64, result: PreloadReport&) {
+    if result.failed == 0 { result.first_line = line; }
+    result.failed += 1;
+}
+fn cri_request(name: const u8[:], out: u8[>..]&) -> bool {
+    var normalized = str(""); var parts = oci_ref::Parts { .. };
+    if oci_ref::parse_reference(name, false, normalized, parts) != 0 { return false; }
+    var spec = str(""); bytes_field(spec, 10, name);
+    out.clear(); bytes_field(out, 10, spec); return true;
+}
+fn cri_call(socket: const u8[:], method: const u8[:], request: const u8[:], out: u8[>..]&) -> i64 {
+    let path = str("/runtime.v1.ImageService/", method);
+    var status = -1;
+    let rc = oci_rpc::unix_unary(socket, path, request, 16777216, 60000, out, status);
+    return image_status(rc, status);
+}
+// Only a successful ImageStatus containing repo tags is a cache hit.
+fn cache_tags(status: i64, reply: const u8[:], out: ImageName[>..]&) -> bool {
+    if status != 0 || reply.len > 1048576 { return false; }
+    let image = field(reply, 1);
+    var fields: oci_pb::Field[>..] = []; var pos = 0;
+    if oci_pb::parse_message(image, 0, fields, pos) != 0 { return false; }
+    var tags: ImageName[>..] = [];
+    for f in fields {
+        if f.number != 2 { continue; }
+        let value = image[f.payload..f.stop];
+        if f.wire != 2 || value.len == 0 || value.len > 512 || contains(value, 0) || tags.len >= 4096 { return false; }
+        tags.push(ImageName { value });
+    }
+    if tags.len == 0 { return false; }
+    out.clear(); out.append(tags); return true;
+}
+fn resolve_line(socket: const u8[:], text: const u8[:], line: i64, images: Resolved[>..]&, result: PreloadReport&) {
+    let name = trim_name(text);
+    if name.len == 0 { return; }
+    var request = str("");
+    if !cri_request(name, request) { result.ignored += 1; return; }
+    var tags: ImageName[>..] = [];
+    var reply = str("");
+    let status = cri_call(socket, "ImageStatus", request, reply);
+    if cache_tags(status, reply, tags) { result.hits += 1; }
+    else {
+        var pulled = str("");
+        if cri_call(socket, "PullImage", request, pulled) != 0 || field(pulled, 1).len == 0 { fail_line(line, result); return; }
+        result.pulled += 1;
+        tags.push(ImageName { name });
+    }
+    for tag in tags {
+        if images.len >= 32768 { fail_line(line, result); return; }
+        var image = str(""); var target = Descriptor { .. };
+        if get_image(socket, tag.value, image) != 0 || !image_target(image, target) { fail_line(line, result); continue; }
+        images.push(Resolved { tag.value, target, line });
+        result.resolved += 1;
+    }
+}
+fn pre_pull(socket: const u8[:], text: const u8[:], out: Resolved[>..]&, report: PreloadReport&) -> i64 {
+    if text.len > 16777216 { return 6; }
+    var result = PreloadReport { stage: 1, .. };
+    var images: Resolved[>..] = [];
+    var line = 1; var start = 0; var limit = false;
+    for i in text.len + 1 {
+        if i - start >= 65536 || line > 32768 {
+            if start < text.len { limit = true; fail_line(line, result); }
+            break;
+        }
+        if i != text.len && text[i] != 10 { continue; }
+        resolve_line(socket, text[start..i], line, images, result);
+        start = i + 1; line += 1;
+    }
+    report = result; out.clear(); out.append(images);
+    if limit { return 6; }
+    return if result.failed == 0 { 0 } else { 8 };
+}
+fn next_stage(stage: i64, errors: i64) -> i64 {
+    if stage < 1 || stage > 4 || errors != 0 { return 0; }
+    return stage + 1;
+}
+fn preload_text(socket: const u8[:], text: const u8[:], mirrors: const u8[:][:], out: Resolved[>..]&, report: PreloadReport&) -> i64 {
+    if mirrors.len > 32 { return 9; }
+    for m in mirrors { if registry_prefix(m).len == 0 { return 9; } }
+    var result = PreloadReport { .. }; var images: Resolved[>..] = [];
+    let rc = pre_pull(socket, text, images, result);
+    if rc != 0 { report = result; return rc; }
+    loop {
+        let stage = next_stage(result.stage, result.failed);
+        if stage == 0 { report = result; return 8; }
+        result.stage = stage;
+        if stage == 5 { break; }
+        for item in images {
+            if stage == 2 {
+                let code = set_pin(socket, item.name, true);
+                if code != 0 && code != 11 { fail_line(item.line, result); }
+            } else if stage == 3 {
+                var tags = ImportReport { .. };
+                if retag(socket, item.name, mirrors, tags) != 0 { fail_line(item.line, result); }
+            } else {
+                var sources = Applied { .. };
+                if label_sources(socket, item.target, item.name, mirrors, sources) != 0 { fail_line(item.line, result); }
+            }
+        }
+    }
+    out.clear(); out.append(images); report = result; return 0;
+}
+fn preload_list(socket: const u8[:], path: const u8[:], mirrors: const u8[:][:], out: Resolved[>..]&, report: PreloadReport&) -> i64 {
+    if path.len < 4 || contains(path, 0) { return 9; }
+    var suffix = str(path[path.len - 4..]); to_lower(suffix);
+    if suffix != ".txt" || stat_kind(path, false) != 1 { return 9; }
+    let size = stat_size(path, false);
+    if size < 0 || size > 16777216 { return 6; }
+    let fd = os_reader::open(path); if fd == 0 { return 8; } defer os_reader::close(fd);
+    var text = str("");
+    loop {
+        let count = os_reader::read(fd, text, min(65536, size + 1 - text.len));
+        if count < 0 || text.len > size { return 8; }
+        if count == 0 { break; }
+    }
+    if text.len != size { return 8; }
+    return preload_text(socket, text, mirrors, out, report);
+}
+fn lease_call(socket: const u8[:], method: const u8[:], request: const u8[:], reply: u8[>..]&) -> i64 {
+    let path = str("/containerd.services.leases.v1.Leases/", method);
+    var status = -1;
+    let rc = oci_rpc::unix_unary(socket, path, request, 16777216, 15000, reply, status);
+    return image_status(rc, status);
+}
+fn legacy_lease(reply: const u8[:]) -> i64 {
+    if reply.len > 1048576 { return -1; }
+    var pos = 0; var fields: oci_pb::Field[>..] = [];
+    if oci_pb::parse_message(reply, 0, fields, pos) != 0 { return -1; }
+    var found = 0;
+    for f in fields {
+        if f.number != 1 || f.wire != 2 { return -1; }
+        let id = field(reply[f.payload..f.stop], 1);
+        if id.len == 0 { return -1; }
+        if id == "k3s" { if found == 1 { return -1; } found = 1; }
+    }
+    return found;
+}
+fn clear_legacy_lease(socket: const u8[:]) -> i64 {
+    var reply = str(""); let rc = lease_call(socket, "List", "", reply);
+    if rc != 0 { return rc; }
+    let decision = legacy_lease(reply);
+    if decision < 0 { return 8; }
+    if decision == 0 { return 0; }
+    var request = str(""); bytes_field(request, 10, "k3s");
+    var empty = str(""); let status = lease_call(socket, "Delete", request, empty);
+    return if status == 7 { 0 } else { status };
 }

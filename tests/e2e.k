@@ -60,5 +60,19 @@ fn main() {
     assert(page.len > 65530 && container_oci::pinned_names(page, batch) == 0 && batch.len == 512);
     assert(container_oci::pinned_names(page[..page.len - 1], batch) == 8 && batch.len == 512);
     assert(container_oci::pinned_names("", batch) == 0 && batch.len == 0);
+    let path = str("preload-", random_seed(), ".TxT"); defer delete_file(path);
+    assert(write_file(path, " \ninvalid reference\r\nlocalhost/check:1\n\nlocalhost/check:2"));
+    var state = container_oci::PreloadReport { .. };
+    var saved: container_oci::Resolved[>..] = [];
+    saved.push(container_oci::Resolved { "old", target, 1 });
+    assert(container_oci::preload_list("", path, ["mirror.test/cache"], saved, state) == 8);
+    assert(state.stage == 1 && state.ignored == 1 && state.first_line == 3 && state.failed == 2 && saved.len == 1 && saved[0].name[..] == "old");
+    var long_line = str(""); for i in 65536 { long_line.push(65); }
+    assert(container_oci::preload_text("", long_line, ["mirror.test"], saved, state) == 6);
+    assert(state.failed == 1 && state.first_line == 1 && saved.len == 1);
+    assert(write_file(path, "\r\nnot valid\n"));
+    assert(container_oci::preload_list("", path, ["mirror.test"], saved, state) == 0 && saved.len == 0 && state.stage == 5 && state.ignored == 1);
+    assert(container_oci::prefix_request(target.digest, "localhost/app:1", ["mirror.test/cache/"], req));
+    assert(container_oci::has_source(req, target.digest, "mirror.test/cache", "app"));
     print("E2E OK");
 }

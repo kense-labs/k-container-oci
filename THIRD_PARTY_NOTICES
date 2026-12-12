@@ -28,3 +28,4 @@ internal/oci_h2.k and oci_rpc.k from kense-labs/k-rpc-grpc 418cc420bd71081c46e91
 internal/oci_pb.k from kense-labs/k-codec-protobuf d2842202f9f01fcbc73fb622b8bc03701e2bb080
 internal/oci_ref.k and oci_ip.k from kense-labs/k-container-reference 035e9ff954e5e531e1c0bf3d3becc5945b5a71b0
 IP parser adapted from https://github.com/kense-labs/k-net-ip at 67f0f964a20f89d00be6d96c99125f560a0aba16
+Unicode White_Space scanner from kense-labs/k-build-semver e84e4a11d3c3da099cce6011ba3386d61bb59a81 (MIT).
